@@ -32,6 +32,7 @@ pub struct HttpContext {
 	pub launches: Option<Arc<LaunchBook>>,
 	pub updates: Option<Arc<crate::updates::Updates>>,
 	pub health_refresh: Option<Arc<dyn Fn() + Send + Sync>>,
+	pub health: Option<tokio::sync::watch::Receiver<crate::health::Health>>,
 	/// Present when the daemon owns shares; the dashboard lists and stops them.
 	pub shares: Option<Arc<crate::share::Shares>>,
 	/// Issued leaf tokens and access requests awaiting approval.
@@ -239,6 +240,7 @@ struct DashboardState {
 	shares: Vec<crate::share::ShareView>,
 	launches: Vec<crate::launch::LaunchView>,
 	updates: Option<crate::updates::Status>,
+	health: Option<crate::health::Health>,
 	requests: Vec<crate::access::PendingView>,
 	tokens: Vec<crate::access::TokenView>,
 }
@@ -290,6 +292,7 @@ async fn dashboard_state(ctx: &HttpContext) -> DashboardState {
 		},
 		launches,
 		updates: ctx.updates.as_ref().map(|updates| updates.status()),
+		health: ctx.health.as_ref().map(|health| *health.borrow()),
 		requests: ctx.access.pending(),
 		tokens: ctx.access.tokens(),
 	}
@@ -309,6 +312,7 @@ async fn serve_events<W: AsyncWriteExt + Unpin>(writer: &mut W, ctx: &HttpContex
 	let mut launch_changes = ctx.launches.as_ref().map(|book| book.state_changes());
 	let mut share_changes = ctx.shares.as_ref().map(|shares| shares.state_changes());
 	let mut update_changes = ctx.updates.as_ref().map(|updates| updates.changes());
+	let mut health_changes = ctx.health.clone();
 
 	const HEADERS: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
 		Cache-Control: no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\
@@ -345,6 +349,10 @@ async fn serve_events<W: AsyncWriteExt + Unpin>(writer: &mut W, ctx: &HttpContex
 				true
 			},
 			changed = wait_change(&mut update_changes) => {
+				if !changed { return Ok(()); }
+				true
+			},
+			changed = wait_change(&mut health_changes) => {
 				if !changed { return Ok(()); }
 				true
 			},
@@ -963,26 +971,92 @@ mod tests {
 		response
 	}
 
+	fn context(directory: &Path) -> HttpContext {
+		HttpContext {
+			dashboard_token: Some("dashboard-owner".into()),
+			tld: "test".into(),
+			https_port: 443,
+			pki_dir: directory.into(),
+			registrations: Arc::new(tokio::sync::Mutex::new(crate::registry::Registry::default())),
+			connections: Arc::new(Connections::default()),
+			operator_tx: tokio::sync::mpsc::channel(1).0,
+			launches: None,
+			updates: None,
+			health_refresh: None,
+			health: None,
+			shares: None,
+			access: Arc::new(Access::load(directory.join("tokens.json")).unwrap()),
+			engine_events: tokio::sync::broadcast::channel(1).0,
+		}
+	}
+
+	async fn next_health(reader: &mut BufReader<tokio::io::DuplexStream>) -> serde_json::Value {
+		use tokio::io::AsyncBufReadExt;
+
+		tokio::time::timeout(std::time::Duration::from_secs(1), async {
+			loop {
+				let mut line = String::new();
+				assert_ne!(reader.read_line(&mut line).await.unwrap(), 0, "event stream closed");
+				if let Some(data) = line.strip_prefix("data: ") {
+					let state: serde_json::Value = serde_json::from_str(data).unwrap();
+					return state["health"].clone();
+				}
+			}
+		})
+		.await
+		.expect("health changes must wake the dashboard stream without a heartbeat")
+	}
+
+	#[tokio::test]
+	async fn dashboard_health_reads_the_shared_channel_and_streams_readiness_changes() {
+		use crate::health::Health;
+
+		let directory = tempfile::tempdir().unwrap();
+		let mut ctx = context(directory.path());
+		assert!(serde_json::to_value(dashboard_state(&ctx).await).unwrap()["health"].is_null());
+		let initial = Health { resolver: false, root_trusted: true };
+		let (health, changes) = tokio::sync::watch::channel(initial);
+		ctx.health = Some(changes);
+		ctx.health_refresh = Some(Arc::new(|| panic!("state emission must not run OS probes")));
+		const REQUEST: &str = "GET /api/local/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+			Authorization: Bearer dashboard-owner\r\n\r\n";
+		let unauthorized = REQUEST.replace("Authorization: Bearer dashboard-owner\r\n", "");
+		for request in [unauthorized.clone(), unauthorized.replace("/state", "/events")] {
+			assert!(dashboard_request(&ctx, &request).await.starts_with("HTTP/1.1 401"));
+		}
+		let response = dashboard_request(&ctx, REQUEST).await;
+		assert!(response.starts_with("HTTP/1.1 200"));
+		let state: serde_json::Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+		assert_eq!(state["health"], serde_json::to_value(initial).unwrap());
+
+		let ctx = Arc::new(ctx);
+		let events_ctx = Arc::clone(&ctx);
+		let (mut writer, reader) = tokio::io::duplex(8192);
+		let events = tokio::spawn(async move { serve_events(&mut writer, &events_ctx).await });
+		let mut reader = BufReader::new(reader);
+		assert_eq!(next_health(&mut reader).await, serde_json::to_value(initial).unwrap());
+		for next in [
+			Health { resolver: true, root_trusted: true },
+			Health { resolver: false, root_trusted: true },
+			Health { resolver: false, root_trusted: false },
+		] {
+			health.send_replace(next);
+			assert_eq!(next_health(&mut reader).await, serde_json::to_value(next).unwrap());
+		}
+		let response = dashboard_request(&ctx, REQUEST).await;
+		let state: serde_json::Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+		assert_eq!(state["health"], serde_json::to_value(Health::default()).unwrap());
+		events.abort();
+		let _ = events.await;
+	}
+
 	#[tokio::test]
 	async fn update_preferences_require_dashboard_authority_and_persist_before_publication() {
 		let directory = tempfile::tempdir().unwrap();
 		let path = directory.path().join("updates.json");
 		let updates = Arc::new(crate::updates::Updates::load_from(path.clone()).unwrap());
-		let ctx = HttpContext {
-			dashboard_token: Some("dashboard-owner".into()),
-			tld: "test".into(),
-			https_port: 443,
-			pki_dir: directory.path().into(),
-			registrations: Arc::new(tokio::sync::Mutex::new(crate::registry::Registry::default())),
-			connections: Arc::new(Connections::default()),
-			operator_tx: tokio::sync::mpsc::channel(1).0,
-			launches: None,
-			updates: Some(Arc::clone(&updates)),
-			health_refresh: None,
-			shares: None,
-			access: Arc::new(Access::load(directory.path().join("tokens.json")).unwrap()),
-			engine_events: tokio::sync::broadcast::channel(1).0,
-		};
+		let mut ctx = context(directory.path());
+		ctx.updates = Some(Arc::clone(&updates));
 		const REQUEST: &str = "POST /api/local/updates/preferences HTTP/1.1\r\nHost: 127.0.0.1\r\n\
 			Authorization: Bearer dashboard-owner\r\nX-Testd-Request: 1\r\nContent-Length: 17\r\n\r\n{\"enabled\":false}";
 		let unauthorized = REQUEST.replace("Authorization: Bearer dashboard-owner\r\n", "");

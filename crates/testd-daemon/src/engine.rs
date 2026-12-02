@@ -67,6 +67,8 @@ pub struct HostEngine {
 	updates: Option<Arc<crate::updates::Updates>>,
 	/// Re-probe health after a local certificate change.
 	health_refresh: Option<Arc<dyn Fn() + Send + Sync>>,
+	/// Published readiness; reading dashboard state never performs an OS probe.
+	health: Option<tokio::sync::watch::Receiver<crate::health::Health>>,
 	/// Operator actions from outside the serve loop. Taken once by `serve`.
 	operator_tx: mpsc::Sender<OperatorRequest>,
 	operator_rx: StdMutex<Option<mpsc::Receiver<OperatorRequest>>>,
@@ -89,6 +91,7 @@ impl HostEngine {
 			launches: None,
 			updates: None,
 			health_refresh: None,
+			health: None,
 			operator_tx,
 			operator_rx: StdMutex::new(Some(operator_rx)),
 		}
@@ -121,6 +124,11 @@ impl HostEngine {
 	/// Attach the health re-probe used after local certificate changes.
 	pub fn set_health_refresh(&mut self, refresh: impl Fn() + Send + Sync + 'static) {
 		self.health_refresh = Some(Arc::new(refresh));
+	}
+
+	/// Attach the daemon's existing readiness channel to dashboard snapshots.
+	pub fn set_health(&mut self, health: tokio::sync::watch::Receiver<crate::health::Health>) {
+		self.health = Some(health);
 	}
 
 	/// The loopback dashboard URL: this listener serves HTTP on the same port.
@@ -201,6 +209,7 @@ impl HostEngine {
 			launches: self.launches.clone(),
 			updates: self.updates.clone(),
 			health_refresh: self.health_refresh.clone(),
+			health: self.health.clone(),
 			shares: self.shares.clone(),
 			access: Arc::clone(&self.access),
 			engine_events: self.event_tx.clone(),

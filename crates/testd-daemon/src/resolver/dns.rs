@@ -14,6 +14,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
 
 use super::{ResolvedName, Resolver};
+use super::native::ReadinessProbe;
 use testd_core::config::DEFAULT_DNS_PORT;
 
 /// Shared state between the DNS server task and the resolver interface.
@@ -25,7 +26,8 @@ pub struct DnsResolver {
 	listen_addr: SocketAddr,
 	answer_addr: Ipv4Addr,
 	elevation: testd_setup::Elevation,
-	_task: crate::task::BackgroundTask,
+	readiness: ReadinessProbe,
+	task: crate::task::BackgroundTask,
 }
 
 impl DnsResolver {
@@ -44,6 +46,7 @@ impl DnsResolver {
 	) -> io::Result<Self> {
 		let listen_addr = socket.local_addr()?;
 		check_loopback(listen_addr)?;
+		let readiness = ReadinessProbe::new(tld, listen_addr, answer_addr)?;
 		let domains: DomainMap = Arc::new(RwLock::new(HashMap::new()));
 		let server_domains = domains.clone();
 		let server_tld = tld.to_owned();
@@ -54,7 +57,7 @@ impl DnsResolver {
 			}
 		}));
 
-		Ok(Self { tld: tld.to_owned(), domains, listen_addr, answer_addr, elevation, _task: task })
+		Ok(Self { tld: tld.to_owned(), domains, listen_addr, answer_addr, elevation, readiness, task })
 	}
 
 	/// The address the DNS server is listening on.
@@ -81,6 +84,10 @@ impl Resolver for DnsResolver {
 
 	fn is_os_configured(&self) -> bool {
 		testd_setup::is_os_resolver_configured(&self.tld, self.listen_addr)
+	}
+
+	fn is_ready(&self) -> bool {
+		!self.task.0.is_finished() && self.readiness.check() && !self.task.0.is_finished()
 	}
 
 	fn apply(&self, names: &[ResolvedName]) -> io::Result<()> {
@@ -282,6 +289,22 @@ mod tests {
 	async fn resolver(tld: &str) -> DnsResolver {
 		let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		DnsResolver::start_with_socket(tld, Ipv4Addr::LOCALHOST, testd_setup::Elevation::Sudo, socket).unwrap()
+	}
+
+	#[tokio::test]
+	async fn a_stopped_dns_server_cannot_report_ready_from_cached_native_answers() {
+		let mut resolver = resolver("test").await;
+		resolver.readiness = ReadinessProbe::start(|| true).unwrap();
+		assert!(resolver.is_ready());
+		resolver.task.0.abort();
+		tokio::time::timeout(std::time::Duration::from_secs(1), async {
+			while !resolver.task.0.is_finished() {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.unwrap();
+		assert!(!resolver.is_ready());
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]

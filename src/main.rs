@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use testd_client::Entry;
 use testd_daemon::control::{self, Dispatch};
 use testd_daemon::health::{self, Action};
+use testd_daemon::resolver::resolve_via_os;
 use testd_setup::Elevation;
 
 #[derive(Parser)]
@@ -794,17 +795,6 @@ async fn doctor(fix: bool, json: bool) -> anyhow::Result<i32> {
 	}
 
 	finish_doctor(checks, exit, json)
-}
-
-/// Resolve a name through the OS resolver a browser uses, not the DNS server
-/// directly, so NRPT, hosts entries, and caches are all exercised.
-fn resolve_via_os(name: &str) -> Option<Vec<std::net::IpAddr>> {
-	use std::net::ToSocketAddrs;
-
-	let mut addrs: Vec<std::net::IpAddr> = (name, 443).to_socket_addrs().ok()?.map(|addr| addr.ip()).collect();
-	addrs.sort();
-	addrs.dedup();
-	(!addrs.is_empty()).then_some(addrs)
 }
 
 /// Start a DNS server for the resolution check. It serves until the process

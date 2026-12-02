@@ -90,6 +90,7 @@ impl Daemon {
 			.edge_enabled
 			.then(|| Arc::new(PkiRoot::new(config.pki_dir.clone())) as Arc<dyn RootAuthority>);
 		let health = Arc::new(HealthMonitor::new(tld.clone(), Arc::clone(&resolver), root, elevation));
+		engine.set_health(health.subscribe());
 		let health_for_http = Arc::clone(&health);
 		engine.set_health_refresh(move || {
 			health_for_http.probe(true);

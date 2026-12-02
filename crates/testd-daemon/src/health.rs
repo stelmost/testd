@@ -32,8 +32,9 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const ROOT_CHECK_TICKS: u32 = 6;
 
 /// Prerequisites a browser needs before `https://<name>.<tld>` works.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Health {
+	/// The running DNS server is reachable through the native OS resolver.
 	pub resolver: bool,
 	pub root_trusted: bool,
 }
@@ -93,8 +94,8 @@ pub struct Notice {
 impl Notice {
 	fn resolver(tld: &str) -> Self {
 		Self {
-			title: "DNS routing is not set up".into(),
-			body: format!("Names ending in .{tld} do not resolve. Set up DNS on this host."),
+			title: "Local DNS is not ready".into(),
+			body: format!("Check the system DNS route and local DNS server for testd.{tld}."),
 			action: Some(Action::SetupResolver),
 		}
 	}
@@ -407,7 +408,7 @@ impl HealthMonitor {
 	/// ticks that do not need it.
 	pub(crate) fn probe(&self, check_root: bool) -> Health {
 		let next = Health {
-			resolver: self.resolver.is_os_configured(),
+			resolver: self.resolver.is_ready(),
 			root_trusted: if check_root { self.is_root_trusted() } else { self.health().root_trusted },
 		};
 		self.publish(next);
@@ -421,12 +422,16 @@ impl HealthMonitor {
 		let result = match action {
 			Action::SetupResolver => self.resolver.ensure_os(),
 			Action::TrustRoot => self.install_root(),
-		};
+		}
+		.and_then(|()| {
+			let after = self.probe(true);
+			if action == Action::SetupResolver && !after.resolver {
+				return Err(io::Error::other(format!("DNS is still not ready for testd.{} after setup", self.tld)));
+			}
+			Ok(())
+		});
 		match result {
-			Ok(()) => {
-				self.probe(true);
-				Ok(())
-			},
+			Ok(()) => Ok(()),
 			Err(e) => {
 				self.emit(Notice::repair_failed(action, &e.to_string()));
 				Err(e)
@@ -568,11 +573,12 @@ mod tests {
 
 	struct FakeResolver {
 		configured: AtomicBool,
+		resolving: AtomicBool,
 	}
 
 	impl FakeResolver {
 		fn new(configured: bool) -> Self {
-			Self { configured: AtomicBool::new(configured) }
+			Self { configured: AtomicBool::new(configured), resolving: AtomicBool::new(true) }
 		}
 	}
 
@@ -588,6 +594,10 @@ mod tests {
 
 		fn is_os_configured(&self) -> bool {
 			self.configured.load(Ordering::SeqCst)
+		}
+
+		fn is_ready(&self) -> bool {
+			self.is_os_configured() && self.resolving.load(Ordering::SeqCst)
 		}
 
 		fn cleanup(&self) -> io::Result<()> {
@@ -714,6 +724,40 @@ mod tests {
 		monitor.probe(true);
 		assert!(notices.try_recv().is_err());
 		assert!(monitor.health().healthy());
+	}
+
+	#[test]
+	fn configured_route_without_native_resolution_is_rechecked_until_recovery() {
+		let resolver = Arc::new(FakeResolver::new(true));
+		resolver.resolving.store(false, Ordering::SeqCst);
+		let monitor = HealthMonitor::new("test".into(), resolver.clone(), None, Elevation::Gui);
+		let mut changes = monitor.subscribe();
+		let mut notices = monitor.notices();
+
+		assert!(!monitor.probe(true).healthy());
+		assert!(changes.has_changed().unwrap());
+		assert!(!changes.borrow_and_update().resolver);
+		assert_eq!(notices.try_recv().unwrap().action, Some(Action::SetupResolver));
+		resolver.resolving.store(true, Ordering::SeqCst);
+		assert!(monitor.probe(false).healthy());
+		assert!(changes.has_changed().unwrap());
+		assert!(changes.borrow_and_update().resolver);
+		assert!(notices.try_recv().is_err());
+
+		resolver.resolving.store(false, Ordering::SeqCst);
+		assert!(!monitor.probe(false).healthy());
+		assert_eq!(notices.try_recv().unwrap().action, Some(Action::SetupResolver));
+	}
+
+	#[test]
+	fn resolver_repair_does_not_claim_readiness_from_configuration_alone() {
+		let resolver = Arc::new(FakeResolver::new(false));
+		resolver.resolving.store(false, Ordering::SeqCst);
+		let monitor = HealthMonitor::new("test".into(), resolver.clone(), None, Elevation::Gui);
+		let error = monitor.repair(Action::SetupResolver).unwrap_err();
+		assert!(error.to_string().contains("DNS is still not ready for testd.test"));
+		assert!(resolver.is_os_configured());
+		assert!(!monitor.health().healthy());
 	}
 
 	#[test]

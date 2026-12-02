@@ -348,9 +348,12 @@ fn is_os_resolver_configured_windows(tld: &str, addr: SocketAddr) -> bool {
 
 #[cfg(any(target_os = "windows", test))]
 fn nrpt_query_command(tld: &str) -> String {
+	/* Configured rules can be shadowed by policy; setup must verify the route Windows applies. */
 	let namespace = powershell_single_quote(&format!(".{tld}"));
 	format!(
-		"$rules = @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object {{ $_.Namespace -contains {namespace} }}); \
+		"$ErrorActionPreference = 'Stop'; \
+		$rules = @(Get-DnsClientNrptPolicy -Effective -ErrorAction Stop | \
+		Where-Object {{ $_.Namespace -contains {namespace} }}); \
 		foreach ($rule in $rules) {{ \
 		if (@($rule.Namespace).Count -ne 1 -or @($rule.NameServers).Count -ne 1 -or \
 		$rule.DirectAccessEnabled -or $rule.DnsSecEnabled -or $rule.DnsSecValidationRequired) {{ exit 1 }}; \
@@ -819,6 +822,8 @@ mod tests {
 	#[test]
 	fn nrpt_query_selects_name_servers_for_namespace() {
 		let command = nrpt_query_command("test");
+		assert!(command.contains("Get-DnsClientNrptPolicy -Effective"));
+		assert!(!command.contains("Get-DnsClientNrptRule"));
 		assert!(command.contains("Namespace -contains '.test'"));
 		assert!(command.contains("NameServers"));
 	}
@@ -827,8 +832,12 @@ mod tests {
 	#[test]
 	fn nrpt_query_prints_ip_address_as_text() {
 		let fixture = concat!(
-			"function Get-DnsClientNrptRule { ",
-			"[pscustomobject]@{ Namespace = @('.test'); NameServers = [ipaddress]'127.0.0.1' } }; ",
+			"function Get-DnsClientNrptRule { throw 'configured rules are not effective policy' }; ",
+			"function Get-DnsClientNrptPolicy { ",
+			"[CmdletBinding()]param([switch]$Effective); if (-not $Effective) { throw 'missing Effective' }; ",
+			"[pscustomobject]@{ Namespace = @('.test'); NameServers = [ipaddress]'127.0.0.1'; ",
+			"QueryPolicy = 'QueryIPv6Only'; SecureNameQueryFallback = 'FallbackPrivate'; ",
+			"DirectAccessEnabled = $false } }; ",
 		);
 		let output = silent_command(windows_helper::powershell().unwrap())
 			.args(["-NoProfile", "-NonInteractive", "-Command"])
@@ -837,6 +846,32 @@ mod tests {
 			.unwrap();
 		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 		assert!(nrpt_has_name_server(&String::from_utf8_lossy(&output.stdout), "127.0.0.1:53".parse().unwrap()));
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn configured_rules_cannot_hide_missing_or_conflicting_effective_policy() {
+		for policy in [
+			"",
+			"[pscustomobject]@{ Namespace = '.test'; NameServers = '192.0.2.1' }",
+			"[pscustomobject]@{ Namespace = '.other'; NameServers = '127.0.0.1' }",
+			"[pscustomobject]@{ Namespace = '.test'; NameServers = '127.0.0.1'; DnsSecValidationRequired = $true }",
+			"throw 'effective policy is unavailable'",
+		] {
+			let fixture = format!(
+				"function Get-DnsClientNrptRule {{ \
+				[pscustomobject]@{{ Namespace = '.test'; NameServers = '127.0.0.1' }} }}; \
+				function Get-DnsClientNrptPolicy {{ [CmdletBinding()]param([switch]$Effective); {policy} }}; "
+			);
+			let output = silent_command(windows_helper::powershell().unwrap())
+				.args(["-NoProfile", "-NonInteractive", "-Command"])
+				.arg(format!("{fixture}{}", nrpt_query_command("test")))
+				.output()
+				.unwrap();
+			let configured = output.status.success()
+				&& nrpt_has_name_server(&String::from_utf8_lossy(&output.stdout), "127.0.0.1:53".parse().unwrap());
+			assert!(!configured, "{policy}");
+		}
 	}
 
 	#[test]

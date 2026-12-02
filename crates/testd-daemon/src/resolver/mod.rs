@@ -1,6 +1,9 @@
 //! DNS resolution for registered domains through a local DNS server.
 
 pub mod dns;
+mod native;
+
+pub use native::resolve_via_os;
 
 use std::io;
 use std::net::Ipv4Addr;
@@ -33,6 +36,11 @@ pub trait Resolver: Send + Sync {
 	/// Whether the OS already routes `.<tld>` queries here.
 	fn is_os_configured(&self) -> bool {
 		true
+	}
+
+	/// Runtime readiness, including native name resolution when a DNS server is running.
+	fn is_ready(&self) -> bool {
+		self.is_os_configured()
 	}
 
 	/// Clear the registered names when the daemon stops.
