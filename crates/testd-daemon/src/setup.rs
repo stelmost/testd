@@ -7,7 +7,7 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -68,7 +68,7 @@ impl Setup {
 
 	/// Stop admission and account for accepted operations before releasing the desktop instance guard.
 	pub async fn shutdown(&mut self) -> io::Result<()> {
-		let _ = self.state.stop.send(true);
+		self.state.stop.send_replace(true);
 		self.finish.close();
 		let mut failures = Vec::new();
 		while let Some(finish) = self.finish.recv().await {
@@ -83,7 +83,14 @@ impl Setup {
 				Err(error) => failures.push(error.to_string()),
 			}
 		}
+		self.state.wait_for_idle().await;
 		if failures.is_empty() { Ok(()) } else { Err(io::Error::other(failures.join("; "))) }
+	}
+}
+
+impl Drop for Setup {
+	fn drop(&mut self) {
+		self.state.stop.send_replace(true);
 	}
 }
 
@@ -104,37 +111,151 @@ impl Finish {
 	}
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupAction {
+	Certificate,
+	Change,
+}
+
 #[derive(PartialEq, Eq)]
-enum FinishState {
+enum SetupPhase {
 	Editing,
+	Changing(SetupAction),
 	Complete,
+}
+
+#[derive(Debug, Serialize)]
+struct ChangeConflict {
+	code: &'static str,
+	error: &'static str,
 }
 
 struct State {
 	token: String,
 	stop: tokio::sync::watch::Sender<bool>,
 	finish: tokio::sync::mpsc::UnboundedSender<Finish>,
-	finish_state: tokio::sync::Mutex<FinishState>,
+	phase: Mutex<SetupPhase>,
+	change_finished: tokio::sync::Notify,
+	operations: Arc<dyn SetupOperations>,
 }
 
 impl State {
-	fn begin_change(&self) -> Result<tokio::sync::MutexGuard<'_, FinishState>, &'static str> {
+	fn begin_change(self: &Arc<Self>, action: SetupAction) -> Result<SetupChange, ChangeConflict> {
+		let mut phase = self.phase.lock().unwrap();
 		if *self.stop.borrow() {
-			return Err("the setup server is stopping");
+			return Err(ChangeConflict { code: "setup_stopping", error: "the setup server is stopping" });
 		}
-		let state = self
-			.finish_state
-			.try_lock()
-			.map_err(|_| "another setup change is in progress")?;
-		if *state == FinishState::Complete {
-			return Err("setup has already completed; open the dashboard from the tray");
+		match *phase {
+			SetupPhase::Editing => {},
+			SetupPhase::Changing(SetupAction::Certificate) => {
+				return Err(ChangeConflict {
+					code: "certificate_install_in_progress",
+					error: "certificate installation is already in progress",
+				});
+			},
+			SetupPhase::Changing(SetupAction::Change) => {
+				return Err(ChangeConflict {
+					code: "setup_change_in_progress",
+					error: "another setup change is in progress",
+				});
+			},
+			SetupPhase::Complete => {
+				return Err(ChangeConflict {
+					code: "setup_complete",
+					error: "setup has already completed; open the dashboard from the tray",
+				});
+			},
 		}
-		Ok(state)
+		*phase = SetupPhase::Changing(action);
+		Ok(SetupChange { state: Arc::clone(self) })
+	}
+
+	fn certificate_installing(&self) -> bool {
+		*self.phase.lock().unwrap() == SetupPhase::Changing(SetupAction::Certificate)
+	}
+
+	async fn wait_for_idle(&self) {
+		loop {
+			let finished = self.change_finished.notified();
+			tokio::pin!(finished);
+			finished.as_mut().enable();
+			if !matches!(*self.phase.lock().unwrap(), SetupPhase::Changing(_)) {
+				return;
+			}
+			finished.await;
+		}
+	}
+}
+
+struct SetupChange {
+	state: Arc<State>,
+}
+
+impl SetupChange {
+	/* The blocking operation owns admission even if its HTTP task is cancelled. */
+	async fn run<T: Send + 'static>(
+		self,
+		operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+	) -> Result<(Self, Result<T, String>), tokio::task::JoinError> {
+		tokio::task::spawn_blocking(move || {
+			let is_stopping = *self.state.stop.borrow();
+			let result = if is_stopping { Err("the setup server is stopping".into()) } else { operation() };
+			(self, result)
+		})
+		.await
+	}
+
+	fn complete(&mut self) {
+		*self.state.phase.lock().unwrap() = SetupPhase::Complete;
+	}
+}
+
+impl Drop for SetupChange {
+	fn drop(&mut self) {
+		{
+			let mut phase = self.state.phase.lock().unwrap();
+			if matches!(*phase, SetupPhase::Changing(_)) {
+				*phase = SetupPhase::Editing;
+			}
+		}
+		self.state.change_finished.notify_waiters();
+	}
+}
+
+trait SetupOperations: Send + Sync {
+	fn status(&self) -> (bool, Option<CertificateStatus>);
+	fn configure_resolver(&self) -> Result<(), String>;
+	fn install_certificate(&self) -> Result<CertificateStatus, String>;
+}
+
+struct NativeSetupOperations;
+
+impl SetupOperations for NativeSetupOperations {
+	fn status(&self) -> (bool, Option<CertificateStatus>) {
+		let resolver = testd_setup::is_os_resolver_configured(TLD, resolver_addr());
+		(resolver, certificate::status(&pki_dir()).ok())
+	}
+
+	fn configure_resolver(&self) -> Result<(), String> {
+		let addr = resolver_addr();
+		testd_setup::setup_os_resolver_gui(TLD, addr).map_err(|error| error.to_string())?;
+		if !testd_setup::is_os_resolver_configured(TLD, addr) {
+			return Err("could not verify the system DNS route after setup".into());
+		}
+		Ok(())
+	}
+
+	fn install_certificate(&self) -> Result<CertificateStatus, String> {
+		certificate::install(&pki_dir())
 	}
 }
 
 /// Bind the setup listener on an ephemeral loopback port and start serving.
 pub fn start(rt: &tokio::runtime::Handle) -> io::Result<Setup> {
+	start_with_operations(rt, Arc::new(NativeSetupOperations))
+}
+
+fn start_with_operations(rt: &tokio::runtime::Handle, operations: Arc<dyn SetupOperations>) -> io::Result<Setup> {
 	let _entered = rt.enter();
 	let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
 	listener.set_nonblocking(true)?;
@@ -144,7 +265,14 @@ pub fn start(rt: &tokio::runtime::Handle) -> io::Result<Setup> {
 	let (stop, stop_rx) = tokio::sync::watch::channel(false);
 	let token = testd_core::config::generate_operator_secret()?;
 	let url = format!("http://{addr}/#token={token}");
-	let state = Arc::new(State { token, stop, finish, finish_state: tokio::sync::Mutex::new(FinishState::Editing) });
+	let state = Arc::new(State {
+		token,
+		stop,
+		finish,
+		phase: Mutex::new(SetupPhase::Editing),
+		change_finished: tokio::sync::Notify::new(),
+		operations,
+	});
 	let task = crate::task::BackgroundTask(rt.spawn(serve(listener, Arc::clone(&state), stop_rx)));
 	Ok(Setup { url, addr, finish: finish_rx, state, task: Some(task) })
 }
@@ -176,7 +304,7 @@ async fn serve(
 		}
 	}
 	drop(listener);
-	let _ = state.stop.send(true);
+	state.stop.send_replace(true);
 	while let Some(result) = requests.join_next().await {
 		if let Err(error) = result {
 			failure.get_or_insert_with(|| io::Error::other(error));
@@ -237,23 +365,22 @@ async fn handle(stream: TcpStream, state: Arc<State>) -> io::Result<()> {
 		)
 		.await;
 	}
+	/* Admit before reading the body so a slow duplicate cannot wait out an active operation. */
+	let mut change = if method == "POST" {
+		let action = if path == "/api/setup/certificate" { SetupAction::Certificate } else { SetupAction::Change };
+		match state.begin_change(action) {
+			Ok(change) => Some(change),
+			Err(error) => return respond_json(&mut writer, "409 Conflict", &error).await,
+		}
+	} else {
+		None
+	};
 	let body = if method == "POST" {
 		tokio::time::timeout(REQUEST_TIMEOUT, read_body(&mut reader, &headers))
 			.await
 			.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP body timed out"))??
 	} else {
 		Vec::new()
-	};
-
-	let _change = if method == "POST" && path != "/api/setup/finish" {
-		match state.begin_change() {
-			Ok(guard) => Some(guard),
-			Err(error) => {
-				return respond_json(&mut writer, "409 Conflict", &serde_json::json!({ "error": error })).await;
-			},
-		}
-	} else {
-		None
 	};
 
 	match (method.as_str(), path.as_str()) {
@@ -266,13 +393,13 @@ async fn handle(stream: TcpStream, state: Arc<State>) -> io::Result<()> {
 			respond(&mut writer, "200 OK", "text/css; charset=utf-8", css.as_bytes()).await
 		},
 		("GET", "/api/setup/state") => {
-			let status = setup_state().await;
+			let status = setup_state(&state).await;
 			respond_json(&mut writer, "200 OK", &status).await
 		},
-		("POST", "/api/setup/resolver") => handle_resolver(&mut writer).await,
-		("POST", "/api/setup/certificate") => handle_certificate(&mut writer).await,
+		("POST", "/api/setup/resolver") => handle_resolver(&mut writer, change.take().unwrap()).await,
+		("POST", "/api/setup/certificate") => handle_certificate(&mut writer, change.take().unwrap()).await,
 		("POST", "/api/setup/secret") => handle_secret(&mut writer, &body).await,
-		("POST", "/api/setup/finish") => handle_finish(&mut writer, &state, &body).await,
+		("POST", "/api/setup/finish") => handle_finish(&mut writer, change.take().unwrap(), &body).await,
 		_ => respond(&mut writer, "404 Not Found", "text/plain", b"Not Found").await,
 	}
 }
@@ -294,48 +421,46 @@ fn resolver_addr() -> SocketAddr {
 struct SetupState {
 	resolver: bool,
 	certificate: Option<CertificateStatus>,
+	certificate_installing: bool,
 }
 
-async fn setup_state() -> SetupState {
-	let resolver = tokio::task::spawn_blocking(|| testd_setup::is_os_resolver_configured(TLD, resolver_addr()))
+async fn setup_state(state: &State) -> SetupState {
+	let operations = Arc::clone(&state.operations);
+	let (resolver, certificate) = tokio::task::spawn_blocking(move || operations.status())
 		.await
-		.unwrap_or(false);
-	let status = tokio::task::spawn_blocking(|| certificate::status(&pki_dir()))
-		.await
-		.ok()
-		.and_then(Result::ok);
-	SetupState { resolver, certificate: status }
+		.unwrap_or((false, None));
+	SetupState { resolver, certificate, certificate_installing: state.certificate_installing() }
 }
 
-async fn handle_resolver(writer: &mut (impl AsyncWriteExt + Unpin)) -> io::Result<()> {
-	let result = tokio::task::spawn_blocking(|| {
-		let addr = resolver_addr();
-		testd_setup::setup_os_resolver_gui(TLD, addr)?;
-		if !testd_setup::is_os_resolver_configured(TLD, addr) {
-			return Err(io::Error::other("could not verify the system DNS route after setup"));
-		}
-		Ok(())
-	})
-	.await;
-	match result {
-		Ok(Ok(())) => respond_json(writer, "200 OK", &serde_json::json!({ "ok": true })).await,
-		Ok(Err(e)) => {
-			respond_json(writer, "500 Internal Server Error", &serde_json::json!({ "error": e.to_string() })).await
+async fn handle_resolver(writer: &mut (impl AsyncWriteExt + Unpin), change: SetupChange) -> io::Result<()> {
+	let operations = Arc::clone(&change.state.operations);
+	match change.run(move || operations.configure_resolver()).await {
+		Ok((_change, Ok(()))) => respond_json(writer, "200 OK", &serde_json::json!({ "ok": true })).await,
+		Ok((_change, Err(error))) => {
+			respond_json(writer, "500 Internal Server Error", &serde_json::json!({ "error": error })).await
 		},
-		Err(e) => {
-			respond_json(writer, "500 Internal Server Error", &serde_json::json!({ "error": e.to_string() })).await
+		Err(error) => {
+			respond_json(writer, "500 Internal Server Error", &serde_json::json!({ "error": error.to_string() })).await
 		},
 	}
 }
 
-async fn handle_certificate(writer: &mut (impl AsyncWriteExt + Unpin)) -> io::Result<()> {
-	match tokio::task::spawn_blocking(|| certificate::install(&pki_dir())).await {
-		Ok(Ok(status)) => respond_json(writer, "200 OK", &status).await,
-		Ok(Err(e)) => respond_json(writer, "500 Internal Server Error", &serde_json::json!({ "error": e })).await,
-		Err(e) => {
-			respond_json(writer, "500 Internal Server Error", &serde_json::json!({ "error": e.to_string() })).await
-		},
+async fn handle_certificate(writer: &mut (impl AsyncWriteExt + Unpin), change: SetupChange) -> io::Result<()> {
+	let operations = Arc::clone(&change.state.operations);
+	match change.run(move || operations.install_certificate()).await {
+		Ok((_change, Ok(status))) => respond_json(writer, "200 OK", &status).await,
+		Ok((_change, Err(error))) => certificate_failure(writer, error).await,
+		Err(error) => certificate_failure(writer, error.to_string()).await,
 	}
+}
+
+async fn certificate_failure(writer: &mut (impl AsyncWriteExt + Unpin), error: String) -> io::Result<()> {
+	respond_json(
+		writer,
+		"500 Internal Server Error",
+		&serde_json::json!({ "code": "certificate_install_failed", "error": error }),
+	)
+	.await
 }
 
 #[derive(Deserialize, Default)]
@@ -407,11 +532,7 @@ struct FinishBody {
 	secret: String,
 }
 
-async fn handle_finish(writer: &mut (impl AsyncWriteExt + Unpin), state: &State, body: &[u8]) -> io::Result<()> {
-	let mut finish_state = match state.begin_change() {
-		Ok(guard) => guard,
-		Err(error) => return respond_json(writer, "409 Conflict", &serde_json::json!({ "error": error })).await,
-	};
+async fn handle_finish(writer: &mut (impl AsyncWriteExt + Unpin), change: SetupChange, body: &[u8]) -> io::Result<()> {
 	let request: FinishBody = serde_json::from_slice(body).unwrap_or(FinishBody { secret: String::new() });
 	let secret = match validate_operator_secret(&request.secret) {
 		Ok(secret) => secret,
@@ -419,9 +540,12 @@ async fn handle_finish(writer: &mut (impl AsyncWriteExt + Unpin), state: &State,
 	};
 
 	let prepare_secret = secret.clone();
-	match tokio::task::spawn_blocking(move || prepare_finish(&prepare_secret)).await {
-		Ok(Ok(())) => {},
-		Ok(Err(error)) => {
+	let mut change = match change
+		.run(move || prepare_finish(&prepare_secret).map_err(|error| error.to_string()))
+		.await
+	{
+		Ok((change, Ok(()))) => change,
+		Ok((_change, Err(error))) => {
 			return respond_json(
 				writer,
 				"500 Internal Server Error",
@@ -437,8 +561,9 @@ async fn handle_finish(writer: &mut (impl AsyncWriteExt + Unpin), state: &State,
 			)
 			.await;
 		},
-	}
+	};
 
+	let state = Arc::clone(&change.state);
 	let (reply, reply_rx) = tokio::sync::oneshot::channel();
 	let (delivery, delivered) = tokio::sync::oneshot::channel();
 	if state.finish.send(Finish { reply, delivered }).is_err() {
@@ -451,9 +576,9 @@ async fn handle_finish(writer: &mut (impl AsyncWriteExt + Unpin), state: &State,
 
 	let response = match reply_rx.await {
 		Ok(Ok(url)) => {
-			*finish_state = FinishState::Complete;
+			change.complete();
 			let response = respond_json(writer, "200 OK", &serde_json::json!({ "url": url })).await;
-			let _ = state.stop.send(true);
+			state.stop.send_replace(true);
 			response
 		},
 		Ok(Err(error)) => {
@@ -668,7 +793,7 @@ mod tests {
 	#[tokio::test]
 	async fn all_setup_mutations_are_excluded_during_a_transaction() {
 		let setup = start(&tokio::runtime::Handle::current()).unwrap();
-		let _change = setup.state.begin_change().unwrap();
+		let _change = setup.state.begin_change(SetupAction::Change).unwrap();
 		let token = setup.url.split("#token=").nth(1).unwrap();
 		let request = format!(
 			"POST /api/setup/unknown HTTP/1.1\r\nHost: 127.0.0.1\r\n\
@@ -708,21 +833,23 @@ mod tests {
 	async fn concurrent_or_completed_finishes_cannot_change_configuration() {
 		let (stop, _) = tokio::sync::watch::channel(false);
 		let (finish, _) = tokio::sync::mpsc::unbounded_channel();
-		let state = State {
+		let state = Arc::new(State {
 			token: "fixture".into(),
 			stop,
 			finish,
-			finish_state: tokio::sync::Mutex::new(FinishState::Editing),
-		};
-		let mut guard = state.begin_change().unwrap();
-		let mut response = Vec::new();
-		handle_finish(&mut response, &state, b"{}").await.unwrap();
-		assert!(response.starts_with(b"HTTP/1.1 409"));
-		*guard = FinishState::Complete;
+			phase: Mutex::new(SetupPhase::Editing),
+			change_finished: tokio::sync::Notify::new(),
+			operations: Arc::new(NativeSetupOperations),
+		});
+		let mut guard = state.begin_change(SetupAction::Change).unwrap();
+		let conflict = state.begin_change(SetupAction::Change).err().unwrap();
+		assert_eq!(conflict.code, "setup_change_in_progress");
+		guard.complete();
 		drop(guard);
-		assert!(state.begin_change().is_err());
-		*state.finish_state.lock().await = FinishState::Editing;
-		assert!(state.begin_change().is_ok());
+		let conflict = state.begin_change(SetupAction::Change).err().unwrap();
+		assert_eq!(conflict.code, "setup_complete");
+		*state.phase.lock().unwrap() = SetupPhase::Editing;
+		assert!(state.begin_change(SetupAction::Change).is_ok());
 	}
 
 	#[cfg(unix)]
@@ -765,3 +892,7 @@ mod tests {
 		assert!(response.starts_with("HTTP/1.1 403"), "{response}");
 	}
 }
+
+#[cfg(test)]
+#[path = "setup_tests.rs"]
+mod operation_tests;
