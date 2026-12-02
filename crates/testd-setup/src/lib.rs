@@ -983,6 +983,7 @@ struct TrustLayout<'a> {
 	directory: &'a str,
 	anchor: &'a str,
 	bundle: &'a str,
+	links_directory: Option<&'a str>,
 	reload: &'a str,
 }
 
@@ -997,6 +998,7 @@ fn trust_layout_for(has_update_ca_certificates: bool, has_fedora_anchors: bool) 
 			directory: "/etc/pki/ca-trust/source/anchors",
 			anchor: "/etc/pki/ca-trust/source/anchors/testd-root.crt",
 			bundle: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+			links_directory: None,
 			reload: "update-ca-trust extract",
 		}
 	} else {
@@ -1004,6 +1006,7 @@ fn trust_layout_for(has_update_ca_certificates: bool, has_fedora_anchors: bool) 
 			directory: "/usr/local/share/ca-certificates",
 			anchor: "/usr/local/share/ca-certificates/testd-root.crt",
 			bundle: "/etc/ssl/certs/ca-certificates.crt",
+			links_directory: Some("/etc/ssl/certs"),
 			reload: "update-ca-certificates",
 		}
 	}
@@ -1030,6 +1033,17 @@ fn trust_owner_marker(layout: &TrustLayout<'_>) -> std::path::PathBuf {
 }
 
 #[cfg(target_os = "linux")]
+fn debian_trust_script(layout: &TrustLayout<'_>) -> String {
+	format!(
+		"trust_anchor={}\ntrust_bundle={}\ntrust_links_directory={}\n{}\n",
+		shell_quote(layout.anchor),
+		shell_quote(layout.bundle),
+		shell_quote(layout.links_directory.unwrap_or_default()),
+		include_str!("debian-trust.sh"),
+	)
+}
+
+#[cfg(target_os = "linux")]
 fn trust_install_script(layout: &TrustLayout<'_>) -> String {
 	let directory = shell_quote(layout.directory);
 	let anchor = shell_quote(layout.anchor);
@@ -1037,12 +1051,15 @@ fn trust_install_script(layout: &TrustLayout<'_>) -> String {
 	let template = shell_quote(&format!("{}/.testd-root.XXXXXX", layout.directory));
 	let owner_template = shell_quote(&format!("{}/.testd-owner.XXXXXX", layout.directory));
 	let reload = layout.reload;
+	let debian = debian_trust_script(layout);
 	// Record ownership only after exclusively linking the new anchor. The ID is
 	// passed on stdin rather than exposing it in the privileged command line.
 	format!(
 		"PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH\n\
 		IFS= read -r owner || exit 1\n\
 		[ -n \"$owner\" ] || exit 1\n\
+		{debian}\
+		require_debian_links_absent || exit {TRUST_ANCHOR_CONFLICT}\n\
 		mkdir -p {directory} || exit 1\n\
 		temporary=$(mktemp {template}) || exit 1\n\
 		trap 'rm -f -- \"$temporary\"' EXIT\n\
@@ -1151,6 +1168,42 @@ fn require_linux_root_absent(layout: &TrustLayout<'_>, cert_pem: &str) -> io::Re
 }
 
 #[cfg(target_os = "linux")]
+fn is_debian_hash_link(name: &std::ffi::OsStr) -> bool {
+	let Some((hash, number)) = name.to_str().and_then(|name| name.split_once('.')) else { return false };
+	hash.len() == 8
+		&& hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+		&& !number.is_empty()
+		&& number.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+#[cfg(target_os = "linux")]
+fn require_linux_trust_removed(layout: &TrustLayout<'_>, cert_pem: &str) -> io::Result<()> {
+	require_linux_root_absent(layout, cert_pem)?;
+	if system_entry_present(Path::new(layout.anchor))? {
+		return Err(trust_ownership_conflict(Path::new(layout.anchor)));
+	}
+	let Some(directory) = layout.links_directory else { return Ok(()) };
+	let directory = Path::new(directory);
+	if !std::fs::symlink_metadata(directory)?.is_dir() {
+		return Err(trust_ownership_conflict(directory));
+	}
+	let pem = directory.join("testd-root.pem");
+	if system_entry_present(&pem)? {
+		return Err(trust_ownership_conflict(&pem));
+	}
+	for entry in std::fs::read_dir(directory)? {
+		let entry = entry?;
+		if is_debian_hash_link(&entry.file_name()) && entry.file_type()?.is_symlink() {
+			let target = std::fs::read_link(entry.path())?;
+			if target == Path::new("testd-root.pem") || target == pem {
+				return Err(trust_ownership_conflict(&entry.path()));
+			}
+		}
+	}
+	Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 enum LinuxTrustPreflight {
 	Compatible,
@@ -1206,20 +1259,26 @@ fn trust_remove_script(layout: &TrustLayout<'_>) -> String {
 	let marker = shell_quote(&trust_owner_marker(layout).to_string_lossy());
 	let template = shell_quote(&format!("{}/.testd-remove.XXXXXX", layout.directory));
 	let reload = layout.reload;
+	let debian = debian_trust_script(layout);
 	format!(
 		"PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH\n\
 		IFS= read -r owner || exit 1\n\
 		[ -n \"$owner\" ] || exit 1\n\
 		temporary=$(mktemp {template}) || exit 1\n\
-		trap 'rm -f -- \"$temporary\"' EXIT\n\
+		trap 'rm -f -- \"$temporary\" \"$temporary.pkcs7\" \"$temporary.bundle\"' EXIT\n\
 		cat > \"$temporary\" || exit 1\n\
+		{debian}\
 		if [ ! -e {marker} ] && [ ! -L {marker} ]; then\n\
 		  if [ -e {anchor} ] || [ -L {anchor} ]; then exit {TRUST_ANCHOR_CONFLICT}; fi\n\
+		  require_debian_links_absent || exit {TRUST_ANCHOR_CONFLICT}\n\
+		  verify_debian_bundle_absent || exit 1\n\
 		  exit 0\n\
 		fi\n\
 		[ -f {marker} ] && [ ! -L {marker} ] || exit {TRUST_ANCHOR_CONFLICT}\n\
 		marker_access=$(stat -c '%u:%a' -- {marker}) || exit {TRUST_ANCHOR_CONFLICT}\n\
 		[ \"$marker_access\" = \"$(id -u):600\" ] || exit {TRUST_ANCHOR_CONFLICT}\n\
+		marker_identity=$(stat -c '%d:%i:%u:%g:%a' -- {marker}) || exit {TRUST_ANCHOR_CONFLICT}\n\
+		marker_digest=$(sha256sum -- {marker}) || exit {TRUST_ANCHOR_CONFLICT}\n\
 		{{\n\
 		  IFS= read -r recorded_owner_hash || exit {TRUST_ANCHOR_CONFLICT}\n\
 		  IFS= read -r recorded_fingerprint || exit {TRUST_ANCHOR_CONFLICT}\n\
@@ -1229,6 +1288,7 @@ fn trust_remove_script(layout: &TrustLayout<'_>) -> String {
 		owner_hash=$(printf '%s' \"$owner\" | sha256sum) || exit 1\n\
 		owner_hash=${{owner_hash%% *}}\n\
 		[ \"$owner_hash\" = \"$recorded_owner_hash\" ] || exit {TRUST_ANCHOR_CONFLICT}\n\
+		check_debian_pem || exit {TRUST_ANCHOR_CONFLICT}\n\
 		if [ -e {anchor} ] || [ -L {anchor} ]; then\n\
 		  [ -f {anchor} ] && [ ! -L {anchor} ] || exit {TRUST_ANCHOR_CONFLICT}\n\
 		  fingerprint=$(stat -c '%d:%i:%u:%g:%a' -- {anchor}) || exit {TRUST_ANCHOR_CONFLICT}\n\
@@ -1236,7 +1296,13 @@ fn trust_remove_script(layout: &TrustLayout<'_>) -> String {
 		  cmp -s -- \"$temporary\" {anchor} || exit {TRUST_ANCHOR_CONFLICT}\n\
 		  rm -- {anchor} || exit 1\n\
 		fi\n\
+		remove_debian_links || exit 1\n\
 		{reload} || exit 1\n\
+		require_debian_links_absent || exit 1\n\
+		verify_debian_bundle_absent || exit 1\n\
+		[ ! -L {marker} ] || exit {TRUST_ANCHOR_CONFLICT}\n\
+		[ \"$(stat -c '%d:%i:%u:%g:%a' -- {marker})\" = \"$marker_identity\" ] || exit {TRUST_ANCHOR_CONFLICT}\n\
+		[ \"$(sha256sum -- {marker})\" = \"$marker_digest\" ] || exit {TRUST_ANCHOR_CONFLICT}\n\
 		rm -- {marker} || exit 1"
 	)
 }
@@ -1393,7 +1459,7 @@ fn untrust_root_linux(cert_pem: &str, elevation: Elevation) -> io::Result<()> {
 	let has_anchor = system_entry_present(anchor)?;
 	let has_marker = system_entry_present(&marker)?;
 	if !has_anchor && !has_marker {
-		return require_linux_root_absent(&layout, cert_pem);
+		return require_linux_trust_removed(&layout, cert_pem);
 	}
 	if !has_marker {
 		return Err(trust_ownership_conflict(anchor));
@@ -1404,7 +1470,7 @@ fn untrust_root_linux(cert_pem: &str, elevation: Elevation) -> io::Result<()> {
 	command.args(["sh", "-c", &script]);
 	let status = run_with_stdin(command, &owned_trust_input(&owner, cert_pem))?;
 	match status.code() {
-		Some(0) => require_linux_root_absent(&layout, cert_pem),
+		Some(0) => require_linux_trust_removed(&layout, cert_pem),
 		Some(TRUST_ANCHOR_CONFLICT) => Err(trust_ownership_conflict(anchor)),
 		_ => Err(io::Error::other("root CA removal or trust-store update failed")),
 	}
@@ -1460,6 +1526,11 @@ fn normalize_pem(pem: &str) -> String {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
+#[path = "debian_trust_tests.rs"]
+mod debian_trust_tests;
+
+#[cfg(test)]
 mod trust_tests {
 	use super::*;
 
@@ -1474,6 +1545,7 @@ mod trust_tests {
 			directory: anchor.parent().unwrap().to_str().unwrap(),
 			anchor: anchor.to_str().unwrap(),
 			bundle: "",
+			links_directory: None,
 			reload: "printf '%s\\n' reloaded >> \"$TESTD_TRUST_LOG\"",
 		};
 		trust_install_script(&layout)
@@ -1494,6 +1566,7 @@ mod trust_tests {
 			directory: anchor.parent().unwrap().to_str().unwrap(),
 			anchor: anchor.to_str().unwrap(),
 			bundle: "",
+			links_directory: None,
 			reload: "printf '%s\\n' reloaded >> \"$TESTD_TRUST_LOG\"",
 		};
 		let mut command = std::process::Command::new("sh");
@@ -1636,6 +1709,7 @@ mod trust_tests {
 			directory: fixture.path().to_str().unwrap(),
 			anchor: anchor.to_str().unwrap(),
 			bundle: "",
+			links_directory: None,
 			reload: "sh -c 'exit 1'",
 		};
 		let mut command = std::process::Command::new("sh");
@@ -1702,6 +1776,7 @@ mod trust_tests {
 			directory: fixture.path().to_str().unwrap(),
 			anchor: anchor.to_str().unwrap(),
 			bundle: bundle.to_str().unwrap(),
+			links_directory: None,
 			reload: "true",
 		};
 		std::fs::write(&anchor, FOREIGN).unwrap();
@@ -1732,6 +1807,7 @@ mod trust_tests {
 			directory: fixture.path().to_str().unwrap(),
 			anchor: anchor.to_str().unwrap(),
 			bundle: bundle.to_str().unwrap(),
+			links_directory: None,
 			reload: "true",
 		};
 		assert_eq!(linux_trust_preflight(&layout, EXPECTED).unwrap_err().kind(), io::ErrorKind::NotFound);
@@ -1891,6 +1967,7 @@ mod trust_tests {
 			directory: fixture.path().to_str().unwrap(),
 			anchor: anchor.to_str().unwrap(),
 			bundle: "",
+			links_directory: None,
 			reload: "sh -c 'exit 17'",
 		};
 		let mut command = std::process::Command::new("sh");
@@ -1907,10 +1984,12 @@ mod trust_tests {
 		let debian = trust_layout_for(true, false);
 		assert_eq!(debian.anchor, "/usr/local/share/ca-certificates/testd-root.crt");
 		assert_eq!(debian.bundle, "/etc/ssl/certs/ca-certificates.crt");
+		assert_eq!(debian.links_directory, Some("/etc/ssl/certs"));
 		assert_eq!(debian.reload, "update-ca-certificates");
 		let fedora = trust_layout_for(false, true);
 		assert_eq!(fedora.anchor, "/etc/pki/ca-trust/source/anchors/testd-root.crt");
 		assert_eq!(fedora.bundle, "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem");
+		assert_eq!(fedora.links_directory, None);
 		assert_eq!(fedora.reload, "update-ca-trust extract");
 		assert_eq!(trust_layout_for(false, false).anchor, debian.anchor, "unrecognised distros keep the old layout");
 		assert_eq!(trust_layout_for(true, true).anchor, debian.anchor);
