@@ -82,7 +82,7 @@ The first release is an unsigned alpha. Do not purchase signing certificates or 
 
 Validate any ad-hoc seal on the final app before producing its DMG, then generate Homebrew definitions and checksums from those final bytes. Bundle sealing and package creation do not replace native installation approval. Keep the privacy manifest from `packaging/macos/PrivacyInfo.xcprivacy`.
 
-[Signing and notarization](#signing-and-notarization) is a credentialed reference outside this alpha. [Homebrew](#homebrew) and [Browser validation](release-validation.md#browser-validation) cover their separate checks.
+[Signing and notarization](#signing-and-notarization) defines the optional credentialed macOS distribution mode outside this unsigned alpha. [Homebrew](#homebrew) and [Browser validation](release-validation.md#browser-validation) cover their separate checks.
 
 The desktop app and host daemon optionally check for newer releases at startup and daily. Users can disable checks persistently in the dashboard. Releases are installed by the user: the archive, `brew upgrade`, or the system package manager. No running executable is replaced automatically.
 
@@ -98,7 +98,7 @@ cannot produce notarized or Authenticode-signed artifacts.
 - [ ] Confirm the published release includes the changelog entry and retain the pre-tag validation results
 - [ ] After the release assets are public, publish the site with the matching root `Cargo.toml` package version
 
-The public workflow does not use trusted distribution signing. A tag-push run creates a draft only if the release does not already exist, uploads all assets, then publishes it. Failed uploads leave a new release as a draft. Prerelease tags retain their prerelease status. Manual workflow runs build candidate artifacts without publishing. A rerun can add missing assets to an existing release, including a public one, and publishes an existing draft after a successful upload, but does not replace existing assets. Do not rerun against a public release unless adding assets is intended. Back up any asset before explicitly replacing it, and do not move an existing release tag to different source.
+The public workflow defaults to unsigned distribution. Developer ID signing requires the explicit macOS mode and provisioned credentials below. A tag-push run creates a draft only if the release does not already exist, uploads all assets, then publishes it. Failed uploads leave a new release as a draft. Prerelease tags retain their prerelease status. Manual workflow runs build candidate artifacts without publishing. A rerun can add missing assets to an existing release, including a public one, and publishes an existing draft after a successful upload, but does not replace existing assets. Do not rerun against a public release unless adding assets is intended. Back up any asset before explicitly replacing it, and do not move an existing release tag to different source.
 
 ### CLI installer
 
@@ -184,69 +184,70 @@ The source archive is fetched once and cached as `dist/testd-0.1.0-source.tar.gz
 
 The first release is an unsigned alpha: Windows stays unsigned, and Linux uses checksums/SBOMs without new signing infrastructure. Free macOS ad-hoc resource sealing may be used only for bundle integrity; it is not Developer ID signing, notarization, or Gatekeeper approval. No paid certificate or Apple Developer Program purchase is required or authorized for this alpha.
 
-The credentialed macOS notarization and Windows Authenticode instructions below are reference material for separately approved trusted-signed delivery outside this alpha. They are not alpha prerequisites and do not authorize purchases. Source publication and CLI source builds do not require these credentials.
+The optional macOS pipeline and Windows Authenticode reference below apply to separately approved trusted-signed delivery outside this alpha. They are not alpha prerequisites and do not authorize purchases. Source publication and CLI source builds do not require these credentials.
 
 ### macOS
 
-#### Prerequisites
+#### Distribution modes
 
-- Apple Developer Program membership (99 USD/year).
-- A `Developer ID Application` certificate in the login keychain, with its private key. `security find-identity -v -p codesigning` lists it.
-- An app-specific password for the Apple ID, or an App Store Connect API key.
-- Xcode command line tools: `codesign`, `xcrun notarytool`, `stapler`, `spctl`.
+`release.yml` uses the existing macOS build matrix and packaging path for both modes. `unsigned` retains cargo-packager's ad-hoc app seal, requires no Apple credentials, and makes no Gatekeeper approval claim. `developer-id` builds only the initial app with cargo-packager, then runs `scripts/macos_release.py` to produce and verify the signed DMG. Windows and Linux packaging retain their existing formats and signing policy. The separate macOS CLI archive is not Developer ID signed by this pipeline.
 
-Store the notary credentials once:
+Manual workflow dispatch has a `macos_distribution` choice, defaulting to `unsigned`. Selecting `developer-id` authorizes that workflow run to contact Apple's timestamp and notarization services; it builds candidates without publishing. Tag runs default to `unsigned`; an owner must explicitly configure repository variable `TESTD_MACOS_DISTRIBUTION=developer-id` before a separately authorized signed release. Keep the mode fixed through candidate validation and tag publication. Missing credentials or failed signing/notarization abort signed packaging; there is no unsigned fallback.
 
-```sh
-xcrun notarytool store-credentials testd-notary \
-  --apple-id you@example.com \
-  --team-id TEAMID1234 \
-  --password "$APP_SPECIFIC_PASSWORD"
-```
+#### Provisioning
 
-#### Build and sign
+The account owner must provision an active Apple Developer Program team, a valid `Developer ID Application` certificate with its private key, and notarization authorization. A development certificate, an installer certificate, and testd's local TLS root are not substitutes. Native Xcode tools must provide `codesign`, `security`, `ditto`, `hdiutil`, `xcrun notarytool`, `xcrun stapler`, and `spctl`.
 
-Use a clean worktree and fresh bundle directory. Build only the `.app` first so the disk image is created from the signed bundle, not from an earlier unsigned copy:
+Configure these references on the trusted release repository. Certificate/private-key and API-key contents belong only in the secret store, never in source, workflow inputs, artifacts, reports, or shell tracing:
 
-```sh
-cargo build --release -p testd-gui --locked
-cargo packager --release --packages testd-gui --formats app \
-  --out-dir "$PWD/target/release/bundle"
-APP=target/release/bundle/Testd.app
-DMG=target/release/bundle/Testd-signed.dmg
-```
+| Reference | Storage | Required material |
+|---|---|---|
+| `TESTD_MACOS_SIGNING_IDENTITY` | Repository variable | Exact 40-digit SHA-1 certificate fingerprint selecting the Developer ID Application identity |
+| `TESTD_MACOS_TEAM_ID` | Repository variable | Expected 10-character Apple Team ID |
+| `TESTD_MACOS_CERTIFICATE_P12_BASE64` | Actions secret | Single-line base64 of the exported Developer ID Application certificate and private key in PKCS#12 format |
+| `TESTD_MACOS_CERTIFICATE_PASSWORD` | Actions secret | Nonempty password protecting that PKCS#12 export |
+| `TESTD_MACOS_NOTARY_KEY_BASE64` | Actions secret | Single-line base64 of the App Store Connect team API private key (`.p8`) |
+| `TESTD_MACOS_NOTARY_KEY_ID` | Actions secret | API key ID authorized for notarization |
+| `TESTD_MACOS_NOTARY_ISSUER_ID` | Actions secret | Issuer UUID for that team API key |
 
-Back up existing signed artifacts before replacing signatures. Sign nested binaries/frameworks first if any are added, then sign and verify the app. Create the disk image only afterward:
+The workflow exposes secrets only to the selected macOS signing step. Use trusted branches/tags and restrict who can dispatch workflows, create release tags, or change signing variables/secrets. CI imports the certificate into an isolated temporary keychain, writes credential files with mode `0600`, and removes the temporary credentials on exit. It deletes its temporary keychain without replacing the default keychain or existing search-list entries. Native subprocesses do not inherit these credential environment variables, and native argv/output are withheld from errors because `security` receives import passwords as arguments. Use a dedicated release runner/account; do not enable process or shell tracing.
 
-```sh
-codesign --force --options runtime --timestamp \
-  --sign "Developer ID Application: Your Name (TEAMID1234)" "$APP"
-codesign --verify --deep --strict --verbose=2 "$APP"
-codesign -d --entitlements - "$APP"
-hdiutil create -volname Testd -srcfolder "$APP" -format UDZO "$DMG"
-codesign --force --timestamp \
-  --sign "Developer ID Application: Your Name (TEAMID1234)" "$DMG"
-```
+For local signing, an owner can instead provision an unlocked keychain containing the Developer ID identity and a `notarytool` Keychain profile in that same keychain. Supply their references with `--keychain` and `--notary-profile`; no private material is accepted as a command-line option. CI uses the team API key route above. Provisioning belongs to the account owner and remains separate from source builds and unsigned releases.
+
+#### Build, sign and notarize
 
 The app is not sandboxed, embeds no webview, and uses no JIT; it requires no added entitlements. Runtime system changes still use the existing authorization helpers. Package metadata is in `crates/testd-gui/Cargo.toml`; do not assume the former Tauri signing environment variable configures cargo-packager.
 
-#### Notarize
+Use a clean worktree and fresh output paths. In a worktree, set `CARGO_TARGET_DIR` to the main checkout's `target/`. The local example uses existing public identity references and an owner-provisioned keychain/profile:
 
 ```sh
-xcrun notarytool submit "$DMG" --keychain-profile testd-notary --wait
-xcrun stapler staple "$DMG"
-xcrun stapler validate "$DMG"
+cargo build --release -p testd-gui --locked --target aarch64-apple-darwin
+cargo packager --release --packages testd-gui --target aarch64-apple-darwin --formats app \
+  --binaries-dir "$CARGO_TARGET_DIR/aarch64-apple-darwin/release" \
+  --out-dir "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle"
+python3 scripts/macos_release.py sign --version 0.1.0-alpha.5 \
+  --app "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle/Testd.app" \
+  --dmg "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle/Testd-signed.dmg" \
+  --work-dir "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/macos-signing" \
+  --record dist/aarch64-apple-darwin.macos-signing.json \
+  --keychain "$TESTD_MACOS_KEYCHAIN" --notary-profile testd-notary
 ```
 
-`--wait` prints the submission id and the result. Keep the id in the release notes. Notarize the `.dmg` after signing the `.app` inside it, or notarize both; stapling the `.dmg` is what users download.
+The helper preserves the original app and refuses existing output, record, or working paths. It signs nested Mach-O code before enclosing bundles with hardened runtime and secure timestamps, then submits a ZIP of the app. Only an `Accepted` result with a submission UUID allows app stapling and verification. It creates a DMG containing that stapled app and the Applications link, signs the DMG, submits it separately, and staples/verifies its ticket. This gives both the downloadable image and the copied app their own tickets. Preserve failed staging paths for diagnosis and use fresh paths for another attempt; back up artifacts before explicitly replacing them.
 
-#### Verify as a user would
+Successful signing writes a public `<target>.macos-signing.json` containing the expected Team ID, bundle/version, final DMG SHA-256, and both accepted submission IDs. Credentials and Keychain profile references are excluded. The workflow rechecks the renamed DMG in `dist/` against that record, mounts it read-only, and verifies the contained app before upload. Homebrew definitions and `SHA256SUMS` are generated from these final bytes.
+
+#### Verify the distributed artifact
 
 ```sh
-spctl -a -vv -t exec "$APP"
+python3 scripts/macos_release.py verify --version 0.1.0-alpha.5 \
+  --team-id "$TESTD_MACOS_TEAM_ID" --dmg dist/Testd_0.1.0-alpha.5_aarch64.dmg \
+  --record dist/aarch64-apple-darwin.macos-signing.json
 ```
 
-Expect `accepted` and `source=Notarized Developer ID`. Also copy the `.dmg` to a clean account, mount it, and launch once: Gatekeeper must accept the first run without a right-click.
+Verification requires the expected Team ID and Developer ID Application authority, secure timestamps, app/nested-code hardened runtime, valid app/DMG signatures and stapled tickets, matching bundle version/privacy manifest, and Gatekeeper `source=Notarized Developer ID` for both image and mounted app. `verify` does not submit artifacts or access signing credentials; native trust assessment may contact Apple.
+
+Retain separate native signoffs on clean, backed-up macOS 15 and 26 arm64 VMs using the same macOS 15-built ARM artifact. Download through Safari with quarantine intact, mount normally, drag the app to Applications in Finder, and launch it without an Open Anyway override. Record actual prompts and repeat launch without network access to exercise the stapled app ticket. Offline fixtures and hosted tool checks do not establish this user flow. The prior alpha E2E used overrides and a `ditto` copy, so it is not signed-delivery or Finder-copy acceptance evidence.
 
 #### Common failures
 
@@ -255,8 +256,8 @@ Expect `accepted` and `source=Notarized Developer ID`. Also copy the `.dmg` to a
 | `Invalid` with "The signature of the binary is invalid" | A nested binary was signed after the bundle, or not at all. Re-sign inside out. |
 | `Invalid` with "hardened runtime is not enabled" | Missing `--options runtime`. |
 | `Invalid` with "The executable does not have the hardened runtime enabled" on a dependency | A sidecar or dylib shipped unsigned. |
-| `spctl` rejects but notarization passed | Staple was skipped; the app was moved out of the stapled dmg. |
-| Submission stuck in `In Progress` for hours | Apple side; resubmit with `--wait` and the same profile. |
+| `spctl` rejects but notarization passed | Inspect the expected Team ID and both tickets on the actual distributed image and mounted app. |
+| Submission timed out or remains `In Progress` | Retain staging and the submission status; a timeout is not acceptance. Diagnose before authorizing another submission. |
 
 ### Windows
 

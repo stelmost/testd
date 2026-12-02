@@ -195,6 +195,7 @@ def main():
 	verify.add_argument('version', nargs='?', default=version)
 	notes = commands.add_parser('release-notes')
 	notes.add_argument('version')
+	notes.add_argument('--macos-distribution', choices=('unsigned', 'developer-id'), default='unsigned')
 	install = commands.add_parser('installer', help='generate a pinned installer in a fresh staging directory')
 	install.add_argument('--version', required=True)
 	install.add_argument('--output', type=pathlib.Path, required=True)
@@ -221,9 +222,13 @@ def main():
 		text = (ROOT / 'CHANGELOG.md').read_text()
 		section = text.split(f'## [{args.version}]', 1)[1].split('\n## [', 1)[0]
 		print(f'## [{args.version}]' + section)
-		print('\nUnsigned distribution: macOS is not Developer ID signed or notarized; Windows artifacts are unsigned.')
-		print('An optional macOS ad-hoc resource seal is bundle-integrity evidence only, '
-			'not trusted signing or Gatekeeper approval.')
+		if args.macos_distribution == 'developer-id':
+			print('\nmacOS desktop distribution: the app and DMG are Developer ID signed, notarized, and stapled.')
+			print('The separate macOS CLI archive is not Developer ID signed. Windows artifacts are unsigned.')
+		else:
+			print('\nUnsigned distribution: macOS is not Developer ID signed or notarized; Windows artifacts are unsigned.')
+			print('An optional macOS ad-hoc resource seal is bundle-integrity evidence only, '
+				'not trusted signing or Gatekeeper approval.')
 		print('Verify `SHA256SUMS` before installing. Workspace SBOMs accompany the release.')
 		print('Linux x86_64 CLI archives are available for GNU libc (`x86_64-unknown-linux-gnu`) '
 			'and as a static musl build (`x86_64-unknown-linux-musl`). Desktop packages use GNU libc.')

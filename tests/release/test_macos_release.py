@@ -184,6 +184,15 @@ class MacosDistributionTests(unittest.TestCase):
 					self.assertRaisesRegex(ValueError, 'not Accepted'):
 				macos.notarize(self.args.dmg, ['--keychain-profile', 'fixture'])
 
+	def test_notarization_rejection_keeps_public_id_without_echoing_other_output(self):
+		result = subprocess.CompletedProcess([], 0,
+			stdout=json.dumps({'id': SUBMISSION, 'status': 'Invalid', 'message': 'withheld detail'}), stderr='')
+		with patch.object(macos, 'run', return_value=result), self.assertRaises(ValueError) as error:
+			macos.notarize(self.args.dmg, ['--keychain-profile', 'fixture'])
+		self.assertIn(SUBMISSION, str(error.exception))
+		self.assertIn('Invalid', str(error.exception))
+		self.assertNotIn('withheld detail', str(error.exception))
+
 	def test_rejected_app_notarization_stops_before_image_creation(self):
 		native = NativeFixture()
 		with patch.object(macos, 'run', side_effect=native), \
@@ -197,11 +206,12 @@ class MacosDistributionTests(unittest.TestCase):
 	def test_signatures_require_expected_team_developer_id_timestamp_and_runtime(self):
 		for old, new, message in ((TEAM, 'WRONG12345', 'Team ID'),
 				('Authority=Developer ID Application:', 'Authority=Apple Development:', 'Developer ID'),
-				('Timestamp=', 'Signed Time=', 'timestamp'), ('(runtime)', '(none)', 'runtime')):
+				('Timestamp=', 'Signed Time=', 'timestamp'), ('(runtime)', '(none)', 'runtime'),
+				('Timestamp=Dec 2, 2026 at 12:00:00', 'Timestamp=none', 'timestamp')):
 			result = subprocess.CompletedProcess([], 0, stdout='', stderr=SIGNATURE.replace(old, new))
 			with self.subTest(message=message), patch.object(macos, 'run', return_value=result), \
 					self.assertRaisesRegex(ValueError, message):
-				macos.verify_signature(self.app, TEAM, app_code=True)
+				macos.verify_hardened_code(self.app, TEAM)
 
 	def test_final_mounted_app_is_checked_and_image_detached_on_failure(self):
 		self.args.dmg.parent.mkdir()
@@ -229,6 +239,16 @@ class MacosCredentialTests(unittest.TestCase):
 				self.fail('credentials must not be yielded')
 		run.assert_not_called()
 		self.assertIn('TESTD_MACOS_CERTIFICATE_P12_BASE64', str(error.exception))
+
+	def test_malformed_secret_material_fails_without_echoing_it(self):
+		values = fixture_secrets()
+		values['TESTD_MACOS_CERTIFICATE_P12_BASE64'] = 'invalid fixture base64!'
+		with patch.dict(os.environ, values, clear=True), patch.object(macos, 'run') as run, \
+				self.assertRaisesRegex(ValueError, 'valid base64') as error:
+			with macos.ci_credentials():
+				self.fail('credentials must not be yielded')
+		run.assert_not_called()
+		self.assertNotIn(values['TESTD_MACOS_CERTIFICATE_P12_BASE64'], str(error.exception))
 
 	def test_ci_keychain_is_isolated_private_and_removed_on_failure(self):
 		calls = []
@@ -268,6 +288,62 @@ class MacosCredentialTests(unittest.TestCase):
 				patch.object(macos, 'run') as run, self.assertRaisesRegex(ValueError, 'native Mac'):
 			macos.require_macos()
 		run.assert_not_called()
+
+
+class MacosWorkflowTests(unittest.TestCase):
+	def test_signed_mode_verifies_distributed_image_before_upload_with_scoped_secrets(self):
+		workflow = (ROOT / '.github/workflows/release.yml').read_text()
+		bundle = workflow.split('\n  bundle:\n', 1)[1].split('\n  sbom:\n', 1)[0]
+		sign = bundle.split('      - name: Sign, notarize, staple and verify macOS app and DMG\n', 1)[1]
+		sign = sign.split('\n      - ', 1)[0]
+		verify = bundle.split('      - name: Verify the final distributed macOS DMG and its mounted app\n', 1)[1]
+		verify = verify.split('\n      - ', 1)[0]
+		condition = "if: runner.os == 'macOS' && steps.macos.outputs.mode == 'developer-id'"
+		self.assertIn(condition, sign)
+		self.assertIn(condition, verify)
+		for name in macos.SECRET_NAMES:
+			self.assertEqual(workflow.count('${{ secrets.' + name + ' }}'), 1)
+			self.assertIn('${{ secrets.' + name + ' }}', sign)
+			self.assertNotIn(name, verify)
+		self.assertIn('--formats ${{ steps.macos.outputs.formats || matrix.formats }}', bundle)
+		self.assertIn('--dmg dist/Testd_', verify)
+		self.assertIn('--record dist/${{ matrix.target }}.macos-signing.json', verify)
+		self.assertLess(bundle.index('scripts/macos_release.py sign'), bundle.index('scripts/release.py package'))
+		self.assertLess(bundle.index('scripts/release.py package'), bundle.index('scripts/macos_release.py verify'))
+		self.assertLess(bundle.index('scripts/macos_release.py verify'), bundle.index('actions/upload-artifact'))
+		self.assertIn('default: unsigned', workflow)
+		self.assertIn("vars.TESTD_MACOS_DISTRIBUTION || 'unsigned'", workflow)
+
+	@unittest.skipUnless(shutil.which('bash'), 'not applicable: workflow selection uses the runner Bash shell')
+	def test_workflow_selects_only_app_for_signed_mode_and_rejects_unknown_mode(self):
+		workflow = (ROOT / '.github/workflows/release.yml').read_text()
+		step = workflow.split('      - name: Select macOS distribution mode\n', 1)[1].split('\n      - ', 1)[0]
+		script = '\n'.join(line[10:] for line in step.split('        run: |\n', 1)[1].splitlines())
+		for target, arch in (('aarch64-apple-darwin', 'aarch64'), ('x86_64-apple-darwin', 'x64')):
+			for mode, formats in (('unsigned', 'app,dmg'), ('developer-id', 'app'), ('invalid', None)):
+				with self.subTest(target=target, mode=mode), tempfile.TemporaryDirectory() as temporary:
+					output = pathlib.Path(temporary) / 'output'
+					result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c',
+						script.replace('${{ matrix.target }}', target)], capture_output=True, text=True,
+						env={**os.environ, 'TESTD_MACOS_DISTRIBUTION': mode, 'GITHUB_OUTPUT': str(output)}, timeout=10)
+					if formats is None:
+						self.assertNotEqual(result.returncode, 0)
+						self.assertFalse(output.exists())
+					else:
+						self.assertEqual(result.returncode, 0, result.stderr)
+						self.assertEqual(output.read_text(), f'mode={mode}\nformats={formats}\narch={arch}\n')
+
+	def test_signed_notes_limit_the_claim_to_macos_desktop_artifacts(self):
+		version = release.tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
+		with patch.object(sys, 'argv', ['release.py', 'release-notes', version,
+				'--macos-distribution', 'developer-id']), redirect_stdout(io.StringIO()) as output:
+			release.main()
+		text = output.getvalue()
+		self.assertIn('app and DMG are Developer ID signed, notarized, and stapled', text)
+		self.assertIn('macOS CLI archive is not Developer ID signed', text)
+		self.assertIn('Windows artifacts are unsigned', text)
+		self.assertNotIn('Unsigned distribution: macOS', text)
+		self.assertNotIn('optional macOS ad-hoc', text)
 
 
 if __name__ == '__main__':

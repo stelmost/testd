@@ -149,20 +149,28 @@ def nested_code(app):
 	return sorted(paths, key=lambda path: (-len(path.parts), str(path)))
 
 
-def verify_signature(path, team_id, *, app_code=False):
-	command = ['codesign', '--verify', '--strict', '--verbose=2']
-	if app_code:
-		command.append('--deep')
-	run([*command, path])
+def signature_metadata(path, team_id):
 	result = run(['codesign', '--display', '--verbose=4', path])
 	metadata = result.stdout + result.stderr
 	if f'TeamIdentifier={team_id}' not in metadata.splitlines():
 		raise ValueError(f'{path.name}: signature has an unexpected or absent Apple Team ID')
 	if not re.search(r'^Authority=Developer ID Application: .+', metadata, re.MULTILINE):
 		raise ValueError(f'{path.name}: a Developer ID Application signature is required')
-	if not re.search(r'^Timestamp=.+', metadata, re.MULTILINE):
+	timestamp = re.search(r'^Timestamp=(.+)$', metadata, re.MULTILINE)
+	if not timestamp or timestamp[1].strip().lower() in ('', 'none', 'not set'):
 		raise ValueError(f'{path.name}: a secure signing timestamp is required')
-	if app_code and not re.search(r'^CodeDirectory .*\(.*\bruntime\b.*\)', metadata, re.MULTILINE):
+	return metadata
+
+
+def verify_signature(path, team_id):
+	run(['codesign', '--verify', '--strict', '--verbose=2', path])
+	return signature_metadata(path, team_id)
+
+
+def verify_hardened_code(path, team_id):
+	run(['codesign', '--verify', '--deep', '--strict', '--verbose=2', path])
+	metadata = signature_metadata(path, team_id)
+	if not re.search(r'^CodeDirectory .*\(.*\bruntime\b.*\)', metadata, re.MULTILINE):
 		raise ValueError(f'{path.name}: hardened runtime is required')
 
 
@@ -178,7 +186,7 @@ def assess(path, assessment_type):
 def verify_app(app, version, team_id):
 	bundle_metadata(app, version)
 	for path in [*nested_code(app), app]:
-		verify_signature(path, team_id, app_code=True)
+		verify_hardened_code(path, team_id)
 	run(['xcrun', 'stapler', 'validate', app])
 	assess(app, 'execute')
 
@@ -188,11 +196,14 @@ def notarize(path, notary):
 		'--wait', '--timeout', '20m', '--output-format', 'json'], timeout=1260)
 	try:
 		value = json.loads(result.stdout)
-		if value['status'] != 'Accepted':
-			raise ValueError('not accepted')
 		submission_id = str(uuid.UUID(value['id']))
+		status = value['status']
+		if status not in ('Accepted', 'Invalid', 'In Progress'):
+			raise ValueError('unknown status')
 	except (ValueError, TypeError, KeyError, AttributeError):
 		raise ValueError('Apple notarization was not Accepted with a submission ID; retain staging') from None
+	if status != 'Accepted':
+		raise ValueError(f'Apple notarization {submission_id} was not Accepted ({status}); retain staging')
 	return {'id': submission_id, 'status': 'Accepted'}
 
 
@@ -253,7 +264,7 @@ def sign(args):
 		options = ['--sign', args.identity, '--keychain', keychain, '--timestamp']
 		for path in [*nested_code(app), app]:
 			run(['codesign', '--force', '--options', 'runtime', *options, path])
-		verify_signature(app, args.team_id, app_code=True)
+		verify_hardened_code(app, args.team_id)
 		archive = args.work_dir / 'Testd.zip'
 		run(['ditto', '-c', '-k', '--keepParent', app, archive], timeout=300)
 		app_notarization = notarize(archive, notary)

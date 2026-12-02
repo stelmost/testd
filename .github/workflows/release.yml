@@ -4,9 +4,19 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      macos_distribution:
+        description: macOS distribution signing (Developer ID requires provisioned secrets and submits to Apple)
+        type: choice
+        options: [unsigned, developer-id]
+        default: unsigned
 
 permissions:
   contents: read
+
+env:
+  # Tags remain unsigned unless the owner explicitly configures the repository variable.
+  TESTD_MACOS_DISTRIBUTION: ${{ inputs.macos_distribution || vars.TESTD_MACOS_DISTRIBUTION || 'unsigned' }}
 
 jobs:
   ci:
@@ -77,6 +87,20 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == 'tag' ]]; then version="${GITHUB_REF_NAME#v}"; fi
           python scripts/release.py verify-version "$version"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Select macOS distribution mode
+        id: macos
+        if: runner.os == 'macOS'
+        run: |
+          case "$TESTD_MACOS_DISTRIBUTION" in
+            unsigned) formats=app,dmg ;;
+            developer-id) formats=app ;;
+            *) printf 'Invalid TESTD_MACOS_DISTRIBUTION\n' >&2; exit 1 ;;
+          esac
+          printf 'mode=%s\nformats=%s\n' "$TESTD_MACOS_DISTRIBUTION" "$formats" >> "$GITHUB_OUTPUT"
+          case '${{ matrix.target }}' in
+            aarch64-apple-darwin) printf 'arch=aarch64\n' >> "$GITHUB_OUTPUT" ;;
+            x86_64-apple-darwin) printf 'arch=x64\n' >> "$GITHUB_OUTPUT" ;;
+          esac
       - id: packager
         if: ${{ !matrix.cli_only }}
         uses: actions/cache@v4
@@ -113,14 +137,39 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: >-
           cargo packager --release --packages testd-gui --target ${{ matrix.target }}
-          --formats ${{ matrix.formats }}
+          --formats ${{ steps.macos.outputs.formats || matrix.formats }}
           --binaries-dir "${{ github.workspace }}/target/${{ matrix.target }}/release"
           --out-dir "${{ github.workspace }}/target/${{ matrix.target }}/release/bundle"
+      - name: Sign, notarize, staple and verify macOS app and DMG
+        if: runner.os == 'macOS' && steps.macos.outputs.mode == 'developer-id'
+        env:
+          TESTD_MACOS_SIGNING_IDENTITY: ${{ vars.TESTD_MACOS_SIGNING_IDENTITY }}
+          TESTD_MACOS_TEAM_ID: ${{ vars.TESTD_MACOS_TEAM_ID }}
+          TESTD_MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.TESTD_MACOS_CERTIFICATE_P12_BASE64 }}
+          TESTD_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.TESTD_MACOS_CERTIFICATE_PASSWORD }}
+          TESTD_MACOS_NOTARY_KEY_BASE64: ${{ secrets.TESTD_MACOS_NOTARY_KEY_BASE64 }}
+          TESTD_MACOS_NOTARY_KEY_ID: ${{ secrets.TESTD_MACOS_NOTARY_KEY_ID }}
+          TESTD_MACOS_NOTARY_ISSUER_ID: ${{ secrets.TESTD_MACOS_NOTARY_ISSUER_ID }}
+        run: >-
+          python scripts/macos_release.py sign --ci-credentials
+          --version "${{ steps.version.outputs.version }}"
+          --app target/${{ matrix.target }}/release/bundle/Testd.app
+          --dmg target/${{ matrix.target }}/release/bundle/Testd-signed.dmg
+          --work-dir target/${{ matrix.target }}/release/macos-signing
+          --record dist/${{ matrix.target }}.macos-signing.json
       - name: Package archives and validate bundle selection without installing
         run: >-
           python scripts/release.py package --version "${{ steps.version.outputs.version }}"
           --target ${{ matrix.target }} --build-dir target/${{ matrix.target }}/release --output dist
           ${{ matrix.cli_only && '--cli-only' || '' }}
+      - name: Verify the final distributed macOS DMG and its mounted app
+        if: runner.os == 'macOS' && steps.macos.outputs.mode == 'developer-id'
+        env:
+          TESTD_MACOS_TEAM_ID: ${{ vars.TESTD_MACOS_TEAM_ID }}
+        run: >-
+          python scripts/macos_release.py verify --version "${{ steps.version.outputs.version }}"
+          --dmg dist/Testd_${{ steps.version.outputs.version }}_${{ steps.macos.outputs.arch }}.dmg
+          --record dist/${{ matrix.target }}.macos-signing.json
       # Installer smoke tests require a separately backed-up, interactive VM.
       - uses: actions/upload-artifact@v4
         with:
@@ -178,7 +227,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python scripts/release.py release-notes "${GITHUB_REF_NAME#v}" > release-notes.md
+          python scripts/release.py release-notes "${GITHUB_REF_NAME#v}" \
+            --macos-distribution "$TESTD_MACOS_DISTRIBUTION" > release-notes.md
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             flags=(--verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file release-notes.md)
             case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac

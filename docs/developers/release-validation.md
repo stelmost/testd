@@ -180,14 +180,15 @@ Complete [INSTALL-01 through INSTALL-10](https://github.com/stelmost/testd/blob/
 
 The first release is an unsigned alpha, not a trusted-signed delivery. A successful free macOS ad-hoc resource seal is bundle-integrity evidence only, never Developer ID signing, notarization, or Gatekeeper approval. Windows remains unsigned; Linux provides checksums/SBOMs without additional signing infrastructure. Record observed OS security prompts and installation outcomes truthfully. The credentialed checks below apply only to a separately approved trusted-signed release, not this alpha.
 
-For a separately approved Developer ID signed and notarized release, verify the actual app and its ticket:
+For a separately approved Developer ID signed and notarized release, verify the final distributed DMG against its signing record. The verifier checks both image and read-only mounted app, expected Team ID/authority, hardened runtime, timestamps, bundle metadata, privacy manifest, both stapled tickets, and Gatekeeper acceptance:
 
 ```sh
-codesign --verify --deep --strict --verbose=2 /path/to/Testd.app
-codesign --display --verbose=4 /path/to/Testd.app
-spctl --assess --type execute -vv /path/to/Testd.app
-xcrun stapler validate /path/to/Testd.app
+python3 scripts/macos_release.py verify --version 0.1.0-alpha.5 \
+  --team-id "$TESTD_MACOS_TEAM_ID" --dmg /path/to/Testd_0.1.0-alpha.5_aarch64.dmg \
+  --record /path/to/aarch64-apple-darwin.macos-signing.json
 ```
+
+The [macOS release pipeline](releasing.md#macos) defines provisioning and explicit signed/unsigned modes. Retain a separate Safari download, Finder drag-copy, and normal first-launch signoff with quarantine intact on macOS 15 and 26. Neither an unsigned alpha's Open Anyway override nor a successful tool assessment establishes that user flow. The separate macOS CLI archive remains outside the desktop signing claim.
 
 For a separately approved Authenticode-signed release, inspect the Windows installer and installed executables:
 
