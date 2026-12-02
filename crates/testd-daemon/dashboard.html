@@ -29,7 +29,7 @@
 		</a>
 		<div class="topbar-actions">
 			<p class="page-meta"><span class="live-dot" id="live-dot" aria-hidden="true"></span>
-				<span id="connection-state">Connecting...</span></p>
+				<span id="connection-state" role="status">Connecting...</span></p>
 			<div class="theme-switch" role="group" aria-label="Color theme">
 				<button type="button" data-theme-choice="system" aria-label="System theme" title="System theme"
 					aria-pressed="true">
@@ -467,13 +467,21 @@
 		if (!isError) noticeTimer = setTimeout(hideNotice, 4000);
 	}
 
-	function setConnection(state) {
+	function setConnection(state, health) {
 		const label = document.getElementById('connection-state');
 		const dot = document.getElementById('live-dot');
 		if (!label || !dot) return;
 		dot.classList.remove('is-connecting', 'is-offline');
 		if (state === 'live') {
-			label.textContent = 'Local daemon · live';
+			if (health?.resolver === true && health.root_trusted === true) {
+				label.textContent = 'Ready';
+			} else {
+				const issues = [];
+				if (health?.resolver === false) issues.push('System DNS unavailable');
+				if (health?.root_trusted === false) issues.push('Root certificate untrusted');
+				label.textContent = issues.join(' · ') || 'Health unknown';
+				dot.classList.add('is-connecting');
+			}
 		} else if (state === 'connecting') {
 			label.textContent = 'Connecting...';
 			dot.classList.add('is-connecting');
@@ -1249,6 +1257,7 @@
 	}
 
 	function renderState(state) {
+		setConnection('live', state.health);
 		renderUpdates(state.updates);
 		renderAdvisory(state.advisory || []);
 		renderDomains(state);
@@ -1422,7 +1431,6 @@
 			reconnectDelay = 1000;
 			const recovered = eventErrorShown;
 			eventErrorShown = false;
-			setConnection('live');
 			if (recovered) {
 				notice('Live updates resumed.', false);
 				certificateState();

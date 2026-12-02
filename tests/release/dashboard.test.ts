@@ -591,11 +591,36 @@ test('dashboard bootstrap survives unavailable session storage and removes the c
 	}
 });
 
+test('dashboard readiness requires native resolver health and system root trust', () => {
+	const label = { textContent: '' };
+	const classes = new Set<string>();
+	const dot = { classList: {
+		add: (name: string) => classes.add(name),
+		remove: (...names: string[]) => names.forEach(name => classes.delete(name)),
+	} };
+	const document = { getElementById: (id: string) => id === 'connection-state' ? label : dot };
+	const render = new Function('document', `return (${inlineFunction(dashboard, 'setConnection', 'emptyState')});`)(document);
+	for (const [resolver, root_trusted, text] of [
+		[false, true, 'System DNS unavailable'], [true, false, 'Root certificate untrusted'],
+		[false, false, 'System DNS unavailable · Root certificate untrusted'], [true, true, 'Ready'],
+	] as const) {
+		render('live', { resolver, root_trusted });
+		expect(label.textContent).toBe(text);
+		expect(classes.has('is-connecting')).toBe(!(resolver && root_trusted));
+	}
+	render('offline');
+	expect(label.textContent).toBe('Reconnecting...');
+	render('live');
+	expect(label.textContent).toBe('Health unknown');
+});
+
 test('setup repair buttons regain their names when a prerequisite disappears', async () => {
 	const setup = await Bun.file(new URL('../../crates/testd-daemon/setup.html', import.meta.url)).text();
 	const button = { disabled: false, textContent: '' };
 	const source = `return (${inlineFunction(setup, 'setReady', 'updateConnection')});`;
-	const setReady = new Function('document', 'isSettingUpResolver', source)({ getElementById: () => button }, false);
+	const setReady = new Function('document', 'isSettingUpResolver', 'isInstallingCertificate', source)(
+		{ getElementById: () => button }, false, false,
+	);
 	for (const [id, label] of [['resolver-action', 'Set up resolver'], ['certificate-action', 'Install certificate']]) {
 		setReady(id, true);
 		expect(button.disabled).toBe(true);
@@ -619,7 +644,8 @@ test('setup confirms resolver readiness from the refreshed state', async () => {
 		const run = new Function('document', 'request', 'getJson', 'setPill', 'notice', 'hideNotice', `
 			let resolverReady = false;
 			let certificateReady = false;
-			let isSettingUpResolver = false;
+			let isSettingUpResolver = false, isInstallingCertificate = false;
+			let refreshSequence = 0, lastAppliedRefresh = 0;
 			${source}
 			return setupResolver;
 		`)(
@@ -635,6 +661,61 @@ test('setup confirms resolver readiness from the refreshed state', async () => {
 		expect(button.textContent).toBe(resolver ? 'Done' : 'Set up resolver');
 		expect(message).toBe(expectedNotice);
 	}
+});
+
+test('certificate setup stays single-flight during polling and verifies trust before reporting success', async () => {
+	const page = await Bun.file(new URL('../../crates/testd-daemon/setup.html', import.meta.url)).text();
+	const variables = page.slice(page.indexOf('let resolverReady'), page.indexOf('function sessionToken('));
+	const actions = page.slice(page.indexOf('function setReady('), page.indexOf('async function loadSecret('));
+	const button = { disabled: false, textContent: '' };
+	const finish = { disabled: true };
+	const document = { getElementById: (id: string) => {
+		if (id === 'certificate-action') return button;
+		if (id === 'finish-action') return finish;
+		return { value: '0123456789012345' };
+	} };
+	let posts = 0;
+	let message = '';
+	let approval = Promise.withResolvers<void>();
+	const request = () => { posts++; return approval.promise; };
+	const stale = Promise.withResolvers<unknown>();
+	let reads = 0;
+	let trusted = false;
+	const getJson = () => ++reads === 1 ? stale.promise : { resolver: true, certificate: { trusted } };
+	const ui = new Function('document', 'request', 'getJson', 'setPill', 'notice', 'hideNotice',
+		variables + actions + 'return { setupCertificate, refresh };')(
+		document, request, getJson, () => {}, (text: string) => { message = text; }, () => {},
+	);
+	const oldPoll = ui.refresh();
+	let install = ui.setupCertificate();
+	await ui.refresh();
+	await ui.setupCertificate();
+	expect(posts).toBe(1);
+	expect(button).toEqual({ disabled: true, textContent: 'Installing...' });
+	approval.reject(new Error('Consent canceled'));
+	await install;
+	expect(message).toContain('Consent canceled');
+	expect(button.disabled).toBe(false);
+	approval = Promise.withResolvers<void>();
+	install = ui.setupCertificate();
+	approval.resolve();
+	await install;
+	expect(message).toContain('Could not verify trust');
+	expect(button.disabled).toBe(false);
+	approval = Promise.withResolvers<void>();
+	install = ui.setupCertificate();
+	trusted = true;
+	await ui.refresh();
+	expect(finish.disabled).toBe(true);
+	approval.resolve();
+	await install;
+	stale.resolve({ resolver: true, certificate: { trusted: false } });
+	await oldPoll;
+	await ui.setupCertificate();
+	expect(posts).toBe(3);
+	expect(message).toBe('Certificate installed.');
+	expect(button).toEqual({ disabled: true, textContent: 'Done' });
+	expect(finish.disabled).toBe(false);
 });
 
 test('setup navigates its own tab only to the returned loopback dashboard', async () => {

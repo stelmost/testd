@@ -207,6 +207,9 @@
 	let resolverReady = false;
 	let certificateReady = false;
 	let isSettingUpResolver = false;
+	let isInstallingCertificate = false;
+	let refreshSequence = 0;
+	let lastAppliedRefresh = 0;
 
 	function sessionToken() {
 		const parameters = new URLSearchParams(location.hash.slice(1));
@@ -268,6 +271,7 @@
 
 	function setReady(id, ready) {
 		if (id === 'resolver-action' && isSettingUpResolver) return;
+		if (id === 'certificate-action' && isInstallingCertificate) return;
 		const button = document.getElementById(id);
 		button.disabled = ready;
 		button.textContent = ready ? 'Done'
@@ -279,7 +283,7 @@
 		const label = document.getElementById('setup-state');
 		if (resolverReady && certificateReady) {
 			dot.className = 'live-dot';
-			label.textContent = 'Ready';
+			label.textContent = 'Configured';
 		} else {
 			dot.className = 'live-dot is-connecting';
 			label.textContent = 'Setup required';
@@ -288,15 +292,18 @@
 
 	function updateFinish() {
 		const secret = document.getElementById('secret-input').value.trim();
-		const ready = resolverReady && certificateReady && secret.length >= 16;
+		const ready = resolverReady && certificateReady && !isInstallingCertificate && secret.length >= 16;
 		document.getElementById('finish-action').disabled = !ready;
 		setPill('finish-pill', ready ? 'Ready' : 'Waiting', ready ? 'ok' : 'muted');
 	}
 
 	async function refresh() {
+		const sequence = ++refreshSequence;
 		let state;
 		try {
 			state = await getJson('/api/setup/state');
+			if (sequence < lastAppliedRefresh) return;
+			lastAppliedRefresh = sequence;
 			resolverReady = state.resolver === true;
 			setPill('resolver-pill', resolverReady ? 'Configured' : 'Required', resolverReady ? 'ok' : 'warn');
 			document.getElementById('resolver-detail').textContent =
@@ -310,6 +317,7 @@
 				state.certificate ? state.certificate.summary : 'The local root has not been created yet.';
 			setReady('certificate-action', certificateReady);
 		} catch (e) {
+			if (sequence < lastAppliedRefresh) return;
 			notice('Cannot read setup state: ' + e.message);
 		}
 		updateConnection();
@@ -337,18 +345,24 @@
 	}
 
 	async function setupCertificate() {
+		if (isInstallingCertificate || certificateReady) return;
+		isInstallingCertificate = true;
 		const button = document.getElementById('certificate-action');
 		button.disabled = true;
 		button.textContent = 'Installing...';
+		hideNotice();
+		updateFinish();
 		try {
 			await request('/api/setup/certificate');
-			await refresh();
-			notice('Certificate installed.', false);
+			const state = await refresh();
+			if (state && certificateReady) notice('Certificate installed.', false);
+			else if (state) notice('Could not verify trust for the installed certificate.');
 		} catch (e) {
 			notice('Certificate install failed: ' + e.message);
 		} finally {
-			button.disabled = false;
-			button.textContent = certificateReady ? 'Done' : 'Install certificate';
+			isInstallingCertificate = false;
+			setReady('certificate-action', certificateReady);
+			updateFinish();
 		}
 	}
 
