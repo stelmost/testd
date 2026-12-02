@@ -314,6 +314,7 @@ class MacosWorkflowTests(unittest.TestCase):
 		self.assertIn('default: unsigned', workflow)
 		self.assertIn("vars.TESTD_MACOS_DISTRIBUTION || 'unsigned'", workflow)
 
+	@unittest.skipIf(os.name == 'nt', 'not applicable: macOS distribution selection runs on a POSIX host')
 	@unittest.skipUnless(shutil.which('bash'), 'not applicable: workflow selection uses the runner Bash shell')
 	def test_workflow_selects_only_app_for_signed_mode_and_rejects_unknown_mode(self):
 		workflow = (ROOT / '.github/workflows/release.yml').read_text()

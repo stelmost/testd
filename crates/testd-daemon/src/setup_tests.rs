@@ -203,7 +203,7 @@ async fn a_duplicate_cannot_delay_its_body_until_the_original_install_finishes()
 
 	let mut duplicate = TcpStream::connect(fixture.setup.addr).await.unwrap();
 	let request = fixture.post(CERTIFICATE_PATH);
-	duplicate.write_all(request[..request.len() - 2].as_bytes()).await.unwrap();
+	duplicate.write_all(&request.as_bytes()[..request.len() - 2]).await.unwrap();
 	/* Admission rejects the duplicate without waiting for its withheld body. */
 	assert_conflict(response(duplicate).await, "certificate_install_in_progress");
 	fixture.outcomes.send(Outcome::Success).unwrap();
