@@ -4,7 +4,7 @@ Format: Keep a Changelog. Versions follow SemVer. The CLI, daemon, and tray ship
 
 ## [Unreleased]
 
-## [0.1.0-alpha.6] - 2026-12-02
+## [0.1.0-alpha.7] - 2026-12-02
 
 ### Added
 
