@@ -835,6 +835,61 @@ mod tests {
 		);
 	}
 
+	#[tokio::test]
+	async fn a_saved_launch_retains_startup_diagnostics_and_trailing_output() {
+		let dir = tempfile::Builder::new().prefix("testd project ").tempdir().unwrap();
+		std::fs::write(dir.path().join("failure detail.bin"), b"failure-\xff\r\nlast-detail").unwrap();
+		let book = Arc::new(book(dir.path().join("launches.json")));
+		let mut definition = definition("one");
+		#[cfg(unix)]
+		let (program, args) =
+			("sh", vec!["-c", "cat 'failure detail.bin' >&2; printf '%s' \"$TESTD_LAUNCH_MARKER\"; exit 7"]);
+		#[cfg(windows)]
+		let (program, args) = (
+			"powershell",
+			vec![
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				concat!(
+					"$b = [IO.File]::ReadAllBytes('failure detail.bin'); ",
+					"[Console]::OpenStandardError().Write($b,0,$b.Length); ",
+					"[Console]::Out.Write($env:TESTD_LAUNCH_MARKER); exit 7"
+				),
+			],
+		);
+		definition.program = program.into();
+		definition.args = args.into_iter().map(String::from).collect();
+		definition.cwd = Some(dir.path().to_str().unwrap().into());
+		definition.env = vec![("TESTD_LAUNCH_MARKER".into(), "saved-environment".into())];
+		definition.entries[0].target = "127.0.0.1:1".into();
+		let saved = book.upsert(definition).unwrap();
+		let (spec, askpass) = book.launch_spec(saved).unwrap();
+		assert!(askpass.is_none());
+		let (state, stop) = reserve_run(&book, RunPhase::Starting);
+		let (_rebind, rebind) = mpsc::channel(1);
+		let (config, host) = output_test_host().await;
+		tokio::time::timeout(Duration::from_secs(30), run_launch(Arc::clone(&book), spec, config, stop, rebind, state))
+			.await
+			.expect("saved launch did not finish");
+		host.abort();
+		let view = book.list().remove(0);
+		assert!(!view.running);
+		assert_eq!(view.error.as_deref(), Some("command exited with status 7"));
+		let stderr: Vec<_> = view
+			.logs
+			.iter()
+			.filter(|log| log.stream == OutputStream::Stderr)
+			.map(|log| log.line.as_str())
+			.collect();
+		assert_eq!(stderr, ["failure-�", "last-detail"]);
+		assert!(
+			view.logs
+				.iter()
+				.any(|log| log.stream == OutputStream::Stdout && log.line == "saved-environment")
+		);
+	}
+
 	#[test]
 	fn launch_phases_keep_the_existing_running_view() {
 		let dir = tempfile::tempdir().unwrap();

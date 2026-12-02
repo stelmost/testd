@@ -262,6 +262,7 @@ async fn run_launch(
 	let mut interrupted_notice = None;
 	let mut stop_responder: Option<oneshot::Sender<()>> = None;
 	let exit_code;
+	let mut wait_error = None;
 	let mut remote_end = None;
 
 	'running: loop {
@@ -272,7 +273,9 @@ async fn run_launch(
 				break;
 			},
 			status = child.wait(), if !is_managed => {
-				exit_code = status.ok().and_then(|s| s.code());
+				let status = status.context("failed to wait for launched command");
+				exit_code = status.as_ref().ok().and_then(|status| status.code());
+				wait_error = status.err();
 				break;
 			},
 			result = startup_rx.recv(), if !started => {
@@ -361,7 +364,9 @@ async fn run_launch(
 						result = rebind(&spec, &session, &mut confirmed, &events, &domain, &target) => result,
 						status = child.wait() => {
 							let _ = respond.send(Err("launch exited during rebind".into()));
-							exit_code = status.ok().and_then(|status| status.code());
+							let status = status.context("failed to wait for launched command");
+							exit_code = status.as_ref().ok().and_then(|status| status.code());
+							wait_error = status.err();
 							break 'running;
 						},
 						command = commands.recv() => match command {
@@ -403,30 +408,25 @@ async fn run_launch(
 			Ok(ssh::End::Stopped) => LaunchEvent::Exited { code: None },
 			Err(error) => LaunchEvent::Failed { message: format!("{error:#}") },
 		}
+	} else if let Some(error) = wait_error {
+		LaunchEvent::Failed { message: format!("{error:#}") }
 	} else {
 		LaunchEvent::Exited { code: exit_code }
 	};
-	process_tree.stop(&mut child).await?;
+	let cleanup = process_tree
+		.stop(&mut child)
+		.await
+		.context("failed to stop launch process tree");
 	if !is_managed {
 		session.stop().await;
 	}
-	for mut reader in output_readers {
-		match tokio::time::timeout(Duration::from_secs(2), &mut reader).await {
-			Ok(result) => result.context("launch output reader failed")?,
-			Err(_) => {
-				reader.abort();
-				let _ = events
-					.send(LaunchEvent::Output {
-						stream: OutputStream::Stderr,
-						line: "testd: output pipe did not close after process cleanup".into(),
-					})
-					.await;
-			},
-		}
-	}
+	/* Drain both pipes before any terminal event, including when cleanup fails. */
+	let capture = drain_output_readers(output_readers, &events).await;
 	for entry in &spec.entries {
 		send_state(&events, &entry.domain, &entry.target, EntryState::Configured, None).await;
 	}
+	cleanup?;
+	capture?;
 	let _ = events.send(outcome).await;
 	if let Some(respond) = stop_responder {
 		let _ = respond.send(());
@@ -656,8 +656,14 @@ fn spawn_child(
 	for (key, value) in &spec.env {
 		command.env(key, value);
 	}
-	let (mut child, process_tree) = ProcessTree::spawn(&mut command, Console::Hidden)
-		.with_context(|| format!("failed to spawn {}", spec.program.display()))?;
+	let (mut child, process_tree) = ProcessTree::spawn(&mut command, Console::Hidden).with_context(|| {
+		let directory = spec
+			.cwd
+			.as_deref()
+			.map_or_else(|| "inherited directory".into(), |cwd| cwd.display().to_string());
+		/* Arguments and environment values may contain credentials. */
+		format!("failed to spawn {} (working directory: {directory})", spec.program.display())
+	})?;
 	let ssh = match &spec.readiness {
 		Readiness::ManagedSsh { app, installation } => {
 			Some(ssh::Session::start(&mut child, app.clone(), installation.clone(), deadline))
@@ -683,13 +689,66 @@ where
 	R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
 	tokio::spawn(async move {
-		let mut lines = BufReader::new(reader).lines();
-		while let Ok(Some(line)) = lines.next_line().await {
-			if events.send(LaunchEvent::Output { stream, line }).await.is_err() {
-				break;
+		let mut reader = BufReader::new(reader);
+		let mut bytes = Vec::new();
+		loop {
+			bytes.clear();
+			let result = reader.read_until(b'\n', &mut bytes).await;
+			if !bytes.is_empty() {
+				if bytes.last() == Some(&b'\n') {
+					bytes.pop();
+					if bytes.last() == Some(&b'\r') {
+						bytes.pop();
+					}
+				}
+				/* Legacy encodings must not discard this line or stop capture of later diagnostics. */
+				let line = String::from_utf8_lossy(&bytes).into_owned();
+				if events.send(LaunchEvent::Output { stream, line }).await.is_err() {
+					return;
+				}
+			}
+			match result {
+				Ok(0) => return,
+				Ok(_) => {},
+				Err(error) => {
+					let name = match stream {
+						OutputStream::Stdout => "stdout",
+						OutputStream::Stderr => "stderr",
+					};
+					let line = format!("testd: could not read command {name}: {error}");
+					let _ = events.send(LaunchEvent::Output { stream: OutputStream::Stderr, line }).await;
+					return;
+				},
 			}
 		}
 	})
+}
+
+async fn drain_output_readers(
+	readers: Vec<tokio::task::JoinHandle<()>>,
+	events: &mpsc::Sender<LaunchEvent>,
+) -> Result<()> {
+	let mut failure = None;
+	for mut reader in readers {
+		match tokio::time::timeout(Duration::from_secs(2), &mut reader).await {
+			Ok(Ok(())) => {},
+			Ok(Err(error)) => {
+				failure.get_or_insert(error);
+			},
+			Err(_) => {
+				reader.abort();
+				let _ = reader.await;
+				let line = "testd: output pipe did not close after process cleanup; captured output may be incomplete";
+				let _ = events
+					.send(LaunchEvent::Output { stream: OutputStream::Stderr, line: line.into() })
+					.await;
+			},
+		}
+	}
+	match failure {
+		Some(error) => Err(error).context("launch output reader failed"),
+		None => Ok(()),
+	}
 }
 
 // --- host session ---
@@ -990,6 +1049,8 @@ async fn deregister_all(
 
 #[cfg(test)]
 mod tests {
+	mod execution;
+
 	use super::*;
 	use std::sync::{Arc, Mutex};
 	use testd_core::protocol::Auth;
@@ -1241,17 +1302,28 @@ mod tests {
 		assert!(stopped.is_ok(), "the descendant survived its process group");
 	}
 
-	#[cfg(unix)]
 	#[tokio::test]
 	async fn a_failed_command_delivers_its_final_output_before_exit() {
 		let host = fake_host().await;
 		let (_listener, target) = target().await;
 		let mut spec = spec(&target);
-		spec.program = "/bin/sh".into();
-		spec.args =
-			vec!["-c".into(), "i=0; while [ $i -lt 200 ]; do echo failure-line >&2; i=$((i + 1)); done; exit 7".into()];
+		#[cfg(unix)]
+		let (program, args) =
+			("sh", vec!["-c", "i=0; while [ $i -lt 200 ]; do echo failure-line >&2; i=$((i + 1)); done; exit 7"]);
+		#[cfg(windows)]
+		let (program, args) = (
+			"powershell",
+			vec![
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				"for ($i = 0; $i -lt 200; $i++) { [Console]::Error.WriteLine('failure-line') }; exit 7",
+			],
+		);
+		spec.program = program.into();
+		spec.args = args.into_iter().map(String::from).collect();
 		let mut launch = launch(spec, config(&host.addr)).await.unwrap();
-		let lines = tokio::time::timeout(Duration::from_secs(5), async {
+		let lines = tokio::time::timeout(Duration::from_secs(30), async {
 			let mut lines = 0;
 			loop {
 				match launch.events().recv().await.expect("launch ended without an exit event") {
