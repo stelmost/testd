@@ -89,7 +89,13 @@ Why testd is built the way it is:
 
 ## Clean up and uninstall
 
-Removing the desktop app package with your OS uninstaller does not remove the `.test` DNS route or trusted root certificate. To clean up completely:
+On Windows, exit Testd from the tray and stop any CLI host or service, then open **Settings > Apps > Installed apps > Testd > Uninstall**. The uninstaller defaults to **Remove owned .test DNS rules and trusted roots**, requests UAC approval, and completes ownership-checked system cleanup before deleting the app. **Also permanently delete this user's Testd profile** is separate and unchecked by default. It deletes `%APPDATA%\testd`, including its local CA and tokens, only after successful system cleanup; an external custom PKI directory is kept.
+
+Cancelling before cleanup makes no changes. Denying UAC or encountering missing ownership evidence, changed integration, or a system-cleanup failure stops app removal and keeps profile data and recovery records for retry. Fix the reported problem and rerun the uninstaller. **Keep DNS rules and trusted roots for a reinstall** removes the app while keeping system integration and profile data. The uninstaller preserves an unrelated `testd://` handler and unrelated files in the installation directory. It removes the handler and login entry only when their commands still match this installation.
+
+Windows upgrades call the uninstaller with `/P /UPDATE` and retain system integration, profile data, and the login entry. Older callers using `/P` have the same retention behavior. Standalone `/S` calls are silent and retain system integration and profile data; they remove an unchanged handler and login entry. None of these unattended modes invokes the privileged cleanup helper or purges the profile. Exit the tray before replacement or removal; a running tray stops uninstall with exit code `2`. Automated system cleanup remains available through the CLI command before an unattended app removal.
+
+On Linux and macOS, removing the desktop package leaves the DNS route and trusted root installed. For those platforms, or for a Windows CLI installation:
 
 1. Stop any running quick launches, SSH apps, and shares. If you use the desktop app, untick **Launch at login** and click **Exit** in the tray menu (or stop `testd host` / your system service).
 2. Remove system integration:

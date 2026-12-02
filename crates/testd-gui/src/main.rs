@@ -6,6 +6,8 @@ mod host;
 mod platform;
 mod private;
 mod tray;
+#[cfg(any(windows, test))]
+mod windows_uninstall;
 
 use anyhow::{Context, bail};
 use tao::event::{Event, StartCause, WindowEvent};
@@ -27,6 +29,20 @@ pub enum UiEvent {
 }
 
 fn main() {
+	#[cfg(windows)]
+	if let Some(result) = windows_uninstall::run_if_requested() {
+		if let Err(error) = result {
+			let message = format!(
+				"Windows cleanup did not complete:\n\n{error:#}\n\n\
+				The application has not been removed. Resolve the reported problem, then retry the uninstaller."
+			);
+			if let Err(error) = platform::show_error(&message) {
+				eprintln!("could not display the uninstall error: {error:#}");
+			}
+			std::process::exit(1);
+		}
+		return;
+	}
 	if testd_daemon::ssh_prompt::run_askpass() {
 		return;
 	}

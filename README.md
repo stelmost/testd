@@ -246,7 +246,9 @@ The local intermediate renews near expiry on startup or certificate minting with
 
 ## Uninstall
 
-Stop the daemon first, then remove the OS resolver route and the trusted root:
+On Windows, exit Testd from the tray, stop any CLI host or service, then open **Settings > Apps > Installed apps > Testd > Uninstall**. The wizard defaults to removing owned `.test` DNS rules and trusted roots before removing the app; approve the UAC prompt. **Also permanently delete this user's Testd profile** is a separate, unchecked option. Leaving it unchecked keeps `%APPDATA%\testd`, including the local CA and tokens. A failed or cancelled system cleanup keeps the app and profile for retry. Choose **Keep DNS rules and trusted roots for a reinstall** to remove only the app. The `testd://` handler is removed only if its command still matches this installation; a replacement handler is preserved.
+
+For CLI installations on Linux, macOS, or Windows, stop the daemon first, then remove the OS resolver route and the trusted root:
 
 ```sh
 testd uninstall
@@ -256,7 +258,7 @@ On Linux, `testd uninstall` removes only owned resolver and trust integration an
 
 Windows setup records newly created NRPT rules and machine-root trust under administrator-only `%ProgramData%/testd/ownership`. Removal requires this installation's private ID and unchanged recorded state. Compatible pre-existing state is reused without adoption; legacy or changed state is preserved and reported. Ownership-record backups remain administrator-only after cleanup.
 
-On macOS, uninstall uses installation-owned resolver and certificate receipts and refuses changed or unowned state. Run cleanup from the logged-in desktop session and approve the native trust-removal authorization. On Windows, `testd uninstall` uses the ownership records described above to clean up NRPT and machine-root trust. After cleanup, remove the executable or desktop app separately.
+On macOS, uninstall uses installation-owned resolver and certificate receipts and refuses changed or unowned state. Run cleanup from the logged-in desktop session and approve the native trust-removal authorization. On Windows, the wizard and `testd uninstall` use the same ownership-checked NRPT and machine-root cleanup. The CLI command leaves binaries in place. Windows upgrades and silent/passive uninstall calls keep system integration and profile data; see [uninstall details](docs/system.md#clean-up-and-uninstall).
 
 ## URL actions
 

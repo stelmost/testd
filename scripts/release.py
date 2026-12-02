@@ -239,7 +239,10 @@ def main():
 		print('```\n')
 		print('The installer detects GNU libc on Linux and otherwise selects musl. '
 			'Set `TESTD_LIBC=gnu` or `TESTD_LIBC=musl` to override its Linux selection.')
-		print('On Linux, macOS, and Windows, stop testd and run `testd uninstall` before removing the app.')
+		print('On Linux and macOS, stop testd and run `testd uninstall` before removing the app.')
+		print('On Windows, exit Testd and use Settings > Apps > Testd > Uninstall. '
+			'The wizard offers owned DNS/root cleanup; profile purge is separate and unchecked. '
+			'Upgrades and silent/passive removals retain system integration and profile data.')
 	elif args.command == 'package':
 		package(args)
 	elif args.command == 'homebrew':

@@ -63,7 +63,10 @@ icons = [
 	'icons/icon.icns',
 	'icons/icon.ico',
 ]
-resources = [{ src = '../../packaging/macos/PrivacyInfo.xcprivacy', target = 'PrivacyInfo.xcprivacy' }]
+resources = [
+	{ src = '../../packaging/macos/PrivacyInfo.xcprivacy', target = 'PrivacyInfo.xcprivacy' },
+	{ src = '../../packaging/windows/LICENSE-MIT', target = 'licenses/cargo-packager-MIT.txt' },
+]
 
 [package.metadata.packager.macos]
 info-plist-path = 'Info.plist'
@@ -89,6 +92,7 @@ libs = ['libayatana-appindicator3.so.1']
 
 [package.metadata.packager.nsis]
 installer-mode = 'currentUser'
+template = '../../packaging/windows/installer.nsi'
 installer-icon = 'icons/icon.ico'
 # cargo-packager 0.11.8 uses BUNDLEID instead of IDENTIFIER in its scheme description.
 preinstall-section = '''

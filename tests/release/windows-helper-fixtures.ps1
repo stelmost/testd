@@ -64,6 +64,7 @@ function Reset-Fixture {
 	$script:removed = 0
 	$script:failActivation = $false
 	$script:failRemoval = $false
+	$script:failRootRemoval = $false
 	$script:removalRecordHook = $null
 	$script:rootTag = 'original properties'
 	$script:raceRoot = $false
@@ -131,6 +132,7 @@ function Add-MachineRoot($cert) {
 	$script:added++
 }
 function Remove-MachineRoot($cert) {
+	if ($script:failRootRemoval) { throw 'fixture root removal failed' }
 	$key = 'root-' + (Get-CertificateFingerprint $cert)
 	Assert ($script:records[$key].State -eq 'removing') 'missing durable root removal intent'
 	if ($script:failRemoval) { throw 'fixture removal failed' }
@@ -327,6 +329,30 @@ try {
 	$script:rootTag = 'original properties'
 	Remove-TestdInstallation testdcheck ('0' * 40) ('0' * 64) $owner
 	Assert ($script:removed -eq 2 -and -not $script:records.Count) 'uninstall missed an earlier recorded route'
+
+	Reset-Fixture
+	Install-TestdNrpt testdcheck 127.0.0.1 $owner
+	Install-TestdRoot $path $thumbprint $fingerprint $owner
+	$script:rules[0].Comment = 'administrator edit'
+	Assert-Fails { Remove-TestdInstallation testdcheck $thumbprint $fingerprint $owner } 'changed'
+	Assert ($script:removed -eq 0 -and $script:records.Count -eq 2 -and $script:roots.Count -eq 1) `
+		'changed NRPT allowed trust removal or discarded a receipt'
+
+	Reset-Fixture
+	Install-TestdNrpt testdcheck 127.0.0.1 $owner
+	Install-TestdRoot $path $thumbprint $fingerprint $owner
+	$script:failRootRemoval = $true
+	Assert-Fails { Remove-TestdInstallation testdcheck $thumbprint $fingerprint $owner } 'fixture root removal failed'
+	Assert ($script:removed -eq 1 -and $script:rules.Count -eq 0 -and $script:roots.Count -eq 1) `
+		'combined cleanup did not stop at the root failure'
+	Assert ($script:records[$recordKey].State -eq 'removing') 'failed cleanup lost the root recovery receipt'
+	Assert (@($script:history | Where-Object { $_.Kind -eq 'nrpt' -and $_.Owner -ceq $owner }).Count -gt 0) `
+		'partial cleanup lost the archived NRPT receipt'
+	$script:failRootRemoval = $false
+	Remove-TestdInstallation testdcheck $thumbprint $fingerprint $owner
+	Remove-TestdInstallation testdcheck $thumbprint $fingerprint $owner
+	Assert ($script:removed -eq 2 -and -not $script:records.Count -and -not $script:roots.Count) `
+		'combined cleanup retry was not idempotent'
 
 	Reset-Fixture
 	Install-TestdNrpt testdcheck 127.0.0.1 $owner

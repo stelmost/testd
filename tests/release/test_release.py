@@ -356,7 +356,10 @@ gh() {
 		self.assertIn('curl -fsSLo testd-install.sh '
 			f'https://github.com/stelmost/testd/releases/download/v{version}/install.sh', text)
 		self.assertIn('\nsh ./testd-install.sh\n', text)
-		self.assertIn('On Linux, macOS, and Windows, stop testd and run `testd uninstall` before removing the app.', text)
+		self.assertIn('On Linux and macOS, stop testd and run `testd uninstall` before removing the app.', text)
+		self.assertIn('Settings > Apps > Testd > Uninstall', text)
+		self.assertIn('profile purge is separate and unchecked', text)
+		self.assertIn('silent/passive removals retain system integration and profile data', text)
 
 	def test_first_alpha_changelog_preserves_finalized_security_claims(self):
 		changelog = (ROOT / 'CHANGELOG.md').read_text()

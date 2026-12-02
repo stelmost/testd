@@ -34,17 +34,30 @@ pub fn run(local_data: LocalDataAction) -> anyhow::Result<()> {
 	)
 }
 
-/* Keep existing instance locks until cleanup finishes; never create a profile just to uninstall it. */
+/* Hold both instance locks through cleanup, including when one application has never been started. */
 #[cfg(any(windows, test))]
 fn require_stopped(directory: &std::path::Path) -> anyhow::Result<Vec<std::fs::File>> {
 	use fs2::FileExt;
 
+	let _directory = match testd_core::private_file::open_directory(directory) {
+		Ok(directory) => directory,
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+		Err(error) => return Err(error).context("cannot inspect the profile; left untouched"),
+	};
 	let mut locks = Vec::new();
 	for name in ["tray.lock", "daemon.lock"] {
 		let path = directory.join(name);
 		let lock = match testd_core::private_file::open(&path) {
 			Ok(lock) => lock,
-			Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+				match testd_core::private_file::create_new(&path) {
+					Ok(lock) => lock,
+					Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+						testd_core::private_file::open(&path)?
+					},
+					Err(error) => return Err(error).context("cannot reserve an uninstall instance lock"),
+				}
+			},
 			Err(error) => return Err(error).with_context(|| format!("cannot inspect {}", path.display())),
 		};
 		lock.try_lock_exclusive()
@@ -215,12 +228,27 @@ mod uninstall_tests {
 			assert!(dir.join("data").is_file());
 			drop(running);
 			let guards = require_stopped(&dir).unwrap();
-			assert_eq!(guards.len(), 1);
+			assert_eq!(guards.len(), 2);
 			let other = std::fs::File::open(&path).unwrap();
 			assert!(other.try_lock_exclusive().is_err());
 			drop(guards);
 			other.try_lock_exclusive().unwrap();
 		}
+	}
+
+	#[test]
+	fn windows_cleanup_reserves_missing_instance_locks_until_it_finishes() {
+		use fs2::FileExt;
+
+		let (_fixture, dir) = local_state();
+		let guards = require_stopped(&dir).unwrap();
+		assert_eq!(guards.len(), 2);
+		for name in ["tray.lock", "daemon.lock"] {
+			let other = testd_core::private_file::open(&dir.join(name)).unwrap();
+			assert!(other.try_lock_exclusive().is_err());
+		}
+		drop(guards);
+		assert_eq!(require_stopped(&dir).unwrap().len(), 2);
 	}
 
 	#[test]
