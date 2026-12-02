@@ -208,6 +208,7 @@
 	let certificateReady = false;
 	let isSettingUpResolver = false;
 	let isInstallingCertificate = false;
+	let serverInstallingCertificate = false;
 	let refreshSequence = 0;
 	let lastAppliedRefresh = 0;
 
@@ -241,7 +242,7 @@
 		});
 		let data = {};
 		try { data = await response.json(); } catch (e) {}
-		if (!response.ok) throw new Error(data.error || response.statusText);
+		if (!response.ok) throw Object.assign(new Error(data.error || response.statusText), { code: data.code });
 		return data;
 	}
 
@@ -271,8 +272,12 @@
 
 	function setReady(id, ready) {
 		if (id === 'resolver-action' && isSettingUpResolver) return;
-		if (id === 'certificate-action' && isInstallingCertificate) return;
 		const button = document.getElementById(id);
+		if (id === 'certificate-action' && (isInstallingCertificate || serverInstallingCertificate)) {
+			button.disabled = true;
+			button.textContent = 'Installing...';
+			return;
+		}
 		button.disabled = ready;
 		button.textContent = ready ? 'Done'
 			: id === 'resolver-action' ? 'Set up resolver' : 'Install certificate';
@@ -292,7 +297,8 @@
 
 	function updateFinish() {
 		const secret = document.getElementById('secret-input').value.trim();
-		const ready = resolverReady && certificateReady && !isInstallingCertificate && secret.length >= 16;
+		const ready = resolverReady && certificateReady && !isInstallingCertificate && !serverInstallingCertificate
+			&& secret.length >= 16;
 		document.getElementById('finish-action').disabled = !ready;
 		setPill('finish-pill', ready ? 'Ready' : 'Waiting', ready ? 'ok' : 'muted');
 	}
@@ -311,6 +317,7 @@
 					: 'Not configured yet.';
 			setReady('resolver-action', resolverReady);
 
+			serverInstallingCertificate = state.certificate_installing === true;
 			certificateReady = Boolean(state.certificate && state.certificate.trusted);
 			setPill('certificate-pill', certificateReady ? 'Trusted' : 'Required', certificateReady ? 'ok' : 'warn');
 			document.getElementById('certificate-detail').textContent =
@@ -345,11 +352,9 @@
 	}
 
 	async function setupCertificate() {
-		if (isInstallingCertificate || certificateReady) return;
+		if (isInstallingCertificate || serverInstallingCertificate || certificateReady) return;
 		isInstallingCertificate = true;
-		const button = document.getElementById('certificate-action');
-		button.disabled = true;
-		button.textContent = 'Installing...';
+		setReady('certificate-action', certificateReady);
 		hideNotice();
 		updateFinish();
 		try {
@@ -358,7 +363,8 @@
 			if (state && certificateReady) notice('Certificate installed.', false);
 			else if (state) notice('Could not verify trust for the installed certificate.');
 		} catch (e) {
-			notice('Certificate install failed: ' + e.message);
+			if (e.code === 'certificate_install_in_progress') serverInstallingCertificate = true;
+			else notice('Certificate install failed: ' + e.message);
 		} finally {
 			isInstallingCertificate = false;
 			setReady('certificate-action', certificateReady);

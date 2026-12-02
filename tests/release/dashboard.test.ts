@@ -618,8 +618,8 @@ test('setup repair buttons regain their names when a prerequisite disappears', a
 	const setup = await Bun.file(new URL('../../crates/testd-daemon/setup.html', import.meta.url)).text();
 	const button = { disabled: false, textContent: '' };
 	const source = `return (${inlineFunction(setup, 'setReady', 'updateConnection')});`;
-	const setReady = new Function('document', 'isSettingUpResolver', 'isInstallingCertificate', source)(
-		{ getElementById: () => button }, false, false,
+	const setReady = new Function('document', 'isSettingUpResolver', 'isInstallingCertificate', 'serverInstallingCertificate', source)(
+		{ getElementById: () => button }, false, false, false,
 	);
 	for (const [id, label] of [['resolver-action', 'Set up resolver'], ['certificate-action', 'Install certificate']]) {
 		setReady(id, true);
@@ -644,7 +644,7 @@ test('setup confirms resolver readiness from the refreshed state', async () => {
 		const run = new Function('document', 'request', 'getJson', 'setPill', 'notice', 'hideNotice', `
 			let resolverReady = false;
 			let certificateReady = false;
-			let isSettingUpResolver = false, isInstallingCertificate = false;
+			let isSettingUpResolver = false, isInstallingCertificate = false, serverInstallingCertificate = false;
 			let refreshSequence = 0, lastAppliedRefresh = 0;
 			${source}
 			return setupResolver;
@@ -681,12 +681,21 @@ test('certificate setup stays single-flight during polling and verifies trust be
 	const stale = Promise.withResolvers<unknown>();
 	let reads = 0;
 	let trusted = false;
-	const getJson = () => ++reads === 1 ? stale.promise : { resolver: true, certificate: { trusted } };
+	let serverInstalling = false;
+	const getJson = () => ++reads === 1 ? stale.promise
+		: { resolver: true, certificate: { trusted }, certificate_installing: serverInstalling };
 	const ui = new Function('document', 'request', 'getJson', 'setPill', 'notice', 'hideNotice',
 		variables + actions + 'return { setupCertificate, refresh };')(
 		document, request, getJson, () => {}, (text: string) => { message = text; }, () => {},
 	);
 	const oldPoll = ui.refresh();
+	serverInstalling = true;
+	await ui.refresh();
+	await ui.setupCertificate();
+	expect(posts).toBe(0);
+	expect(button).toEqual({ disabled: true, textContent: 'Installing...' });
+	serverInstalling = false;
+	await ui.refresh();
 	let install = ui.setupCertificate();
 	await ui.refresh();
 	await ui.setupCertificate();
