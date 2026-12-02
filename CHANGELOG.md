@@ -4,6 +4,20 @@ Format: Keep a Changelog. Versions follow SemVer. The CLI, daemon, and tray ship
 
 ## [Unreleased]
 
+## [0.1.0-alpha.6] - 2026-12-02
+
+### Added
+
+- Windows NSIS uninstaller now offers ownership-checked NRPT resolver and root certificate cleanup before removing application files, with optional profile purge as a separate unchecked choice; upgrades and silent/passive removals retain system integration and profile data, and a running tray blocks removal
+- Optional macOS Developer ID signing, notarization, stapling, and verification for desktop release bundles (public tag releases remain unsigned unless explicitly enabled)
+
+### Fixed
+
+- Debian and Ubuntu root certificate uninstall now verifies recorded ownership before removing the trust anchor and running `update-ca-certificates`, leaving unowned or modified files untouched
+- Host readiness and dashboard health now verify native OS DNS resolution for `.test` names before reporting ready
+- Concurrent certificate setup requests are now rejected by the host, and the browser setup flow guards against duplicate triggers and tracks in-progress certificate setup across tabs
+- Quick launches now retain startup diagnostics and trailing stdout/stderr output when a process exits early or stops
+
 ## [0.1.0-alpha.5] - 2026-11-26
 
 ### Fixed
