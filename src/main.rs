@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod doctor_tests;
 mod host;
 
 use std::io::IsTerminal;
@@ -615,21 +617,16 @@ async fn doctor(fix: bool, json: bool) -> anyhow::Result<i32> {
 		// dashboard name the way a browser does, through the OS resolver.
 		let dashboard = format!("testd.{tld}");
 		let expected = std::net::IpAddr::V4(config.answer_addr);
-		let mut resolved = resolve_via_os(&dashboard);
-		// The route can be correct while the host is not running yet. Answer the
-		// dashboard name from a one-shot server so this checks the OS route
-		// instead of requiring `testd host`. `false` means the port is taken,
-		// usually by the running host.
+		/* Keep DNS serving through resolution and cache repair, starting before an OS lookup can cache a failure. */
 		let mut probe_error = None;
-		if !matches!(&resolved, Some(addrs) if addrs.contains(&expected)) {
-			match start_resolution_probe(tld, config.answer_addr).await {
-				Ok(true) => {
-					resolved = resolve_via_os_until(&dashboard, expected, std::time::Duration::from_secs(2)).await;
-				},
-				Ok(false) => {},
-				Err(error) => probe_error = Some(error),
-			}
-		}
+		let _resolution_probe = match start_resolution_probe(tld, config.answer_addr).await {
+			Ok(probe) => probe,
+			Err(error) => {
+				probe_error = Some(error);
+				None
+			},
+		};
+		let resolved = resolve_via_os_until(&dashboard, expected, std::time::Duration::from_secs(2)).await;
 		// A route can exist while mDNSResponder or systemd-resolved still answers
 		// from a stale cache. Rewriting the route also refreshes that cache.
 		let resolved = if fix && !matches!(&resolved, Some(addrs) if addrs.contains(&expected)) {
@@ -666,6 +663,7 @@ async fn doctor(fix: bool, json: bool) -> anyhow::Result<i32> {
 	let pki_dir = config.pki_dir.clone();
 	let validity =
 		if fix { testd_pki::Ca::load_or_init(&pki_dir).map(|_| ()) } else { testd_pki::check_validity(&pki_dir) };
+	let is_pki_ready = validity.is_ok();
 	match validity {
 		Ok(()) => {
 			checks.push(Check::ok("pki", "root and intermediate can issue transport and browser certificates".into()))
@@ -764,6 +762,21 @@ async fn doctor(fix: bool, json: bool) -> anyhow::Result<i32> {
 
 	let edge_port = if config.edge_enabled { config.edge_addr.port() } else { 443 };
 	let mut status = caddy::probe(tld, edge_port);
+	let mut edge_probe_error = None;
+	let _edge_probe = if config.edge_enabled && is_pki_ready && status == EdgeStatus::Unreachable {
+		match start_edge_probe(tld, &config) {
+			Ok(probe) => {
+				status = caddy::probe(tld, edge_port);
+				Some(probe)
+			},
+			Err(error) => {
+				edge_probe_error = Some(error);
+				None
+			},
+		}
+	} else {
+		None
+	};
 	if config.edge_enabled
 		&& status == EdgeStatus::Untrusted
 		&& fix
@@ -782,11 +795,16 @@ async fn doctor(fix: bool, json: bool) -> anyhow::Result<i32> {
 		},
 		EdgeStatus::Unreachable => {
 			exit = exit.max(3);
-			checks.push(Check::fail(
-				"edge",
-				format!("nothing is serving HTTPS on port {edge_port}"),
-				"start `testd host` (or Caddy) and rerun",
-			));
+			let detail = match edge_probe_error {
+				Some(error) => format!("HTTPS probe failed: {error:#}"),
+				None => format!("nothing is serving HTTPS on port {edge_port}"),
+			};
+			let fix = if config.edge_enabled {
+				"check the PKI and HTTPS port above; run `testd doctor --fix`"
+			} else {
+				"start your external HTTPS front (such as Caddy) and rerun"
+			};
+			checks.push(Check::fail("edge", detail, fix));
 		},
 		EdgeStatus::Unknown => {
 			exit = exit.max(3);
@@ -797,20 +815,34 @@ async fn doctor(fix: bool, json: bool) -> anyhow::Result<i32> {
 	finish_doctor(checks, exit, json)
 }
 
-/// Start a DNS server for the resolution check. It serves until the process
-/// exits. Returns `false` when the DNS port is already in use, which usually
-/// means the host owns it.
-async fn start_resolution_probe(tld: &str, answer_addr: std::net::Ipv4Addr) -> std::io::Result<bool> {
+/// Keep the returned server alive for the resolution check; `None` leaves an existing DNS listener in use.
+async fn start_resolution_probe(
+	tld: &str,
+	answer_addr: std::net::Ipv4Addr,
+) -> std::io::Result<Option<testd_daemon::resolver::dns::DnsResolver>> {
 	use testd_daemon::resolver::Resolver as _;
 
 	match testd_daemon::resolver::dns::DnsResolver::start(tld, answer_addr, Elevation::Sudo).await {
 		Ok(probe) => {
 			probe.apply(&[])?;
-			Ok(true)
+			Ok(Some(probe))
 		},
-		Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Ok(false),
+		Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Ok(None),
 		Err(error) => Err(error),
 	}
+}
+
+fn start_edge_probe(tld: &str, config: &testd_core::config::HostConfig) -> anyhow::Result<testd_daemon::edge::Edge> {
+	use std::sync::Arc;
+	use testd_daemon::edge::{self, EdgeContext};
+
+	let context = EdgeContext::new(tld, Arc::default());
+	edge::start(
+		Arc::new(context),
+		Some(config.edge_addr),
+		std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+		&config.pki_dir,
+	)
 }
 
 /// Poll the OS resolver until it returns `expected` or the timeout elapses.

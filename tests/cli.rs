@@ -450,6 +450,45 @@ fn doctor_missing_config_exits_1_with_json() {
 	assert_eq!(value["checks"][0]["name"], "config");
 }
 
+#[tokio::test]
+async fn doctor_without_a_host_starts_and_stops_its_https_probe() {
+	use std::net::TcpListener;
+	use std::time::Duration;
+
+	let home = TempDir::new().unwrap();
+	let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+	let edge_addr = listener.local_addr().unwrap();
+	drop(listener);
+	let directory = config_dir(home.path());
+	std::fs::create_dir_all(&directory).unwrap();
+	std::fs::write(
+		directory.join("config.toml"),
+		format!("[host]\nsecret = 'doctor-fixture'\ncaddy_config_path = ''\nedge_addr = '{edge_addr}'\n"),
+	)
+	.unwrap();
+	testd_pki::Ca::load_or_init(&directory.join("pki")).unwrap();
+
+	for _ in 0..2 {
+		let mut command = tokio::process::Command::from(testd_command(home.path(), &["doctor", "--json"]));
+		let output = tokio::time::timeout(Duration::from_secs(30), command.kill_on_drop(true).output())
+			.await
+			.expect("doctor must finish without a running host")
+			.unwrap();
+		let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+			.unwrap_or_else(|error| panic!("doctor JSON: {error}; {}", String::from_utf8_lossy(&output.stderr)));
+		let edge = value["checks"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|check| check["name"] == "edge")
+			.unwrap();
+		/* The fixture root is not installed, but HTTPS must serve and trust must still be checked. */
+		assert!(matches!(edge["detail"].as_str(), Some("ready" | "certificate not trusted")), "{value}");
+		assert!(!directory.join("control.json").exists(), "doctor must not leave a daemon running");
+		TcpListener::bind(edge_addr).expect("doctor must release the HTTPS port on exit");
+	}
+}
+
 #[test]
 fn run_warns_about_single_label_names_before_connecting() {
 	let home = TempDir::new().unwrap();

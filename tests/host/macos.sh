@@ -52,6 +52,30 @@ PY
 		fail 'system resolver route'
 	fi
 	check_system_trust
+
+	section 'doctor without a host'
+	stop_daemon
+	for mode in check fix; do
+		args=(doctor --json)
+		if [ "$mode" = 'fix' ]; then args+=(--fix); fi
+		if HOME="$TEST_HOME" "$TESTD_BIN" "${args[@]}" \
+			>"$TEST_HOME/doctor-no-host-$mode.json" 2>"$TEST_HOME/doctor-no-host-$mode.log"; then
+			pass "doctor without a host ($mode)"
+		else
+			fail "doctor without a host ($mode)"
+		fi
+		if python3 - "$TEST_HOME/doctor-no-host-$mode.json" <<'PY'
+import json, sys
+value = json.load(open(sys.argv[1]))
+checks = {check['name']: check for check in value['checks']}
+assert all(checks[name]['ok'] is True for name in ('resolution', 'edge')), checks
+PY
+		then
+			pass "resolution and edge without a host ($mode)"
+		else
+			fail "resolution or edge without a host ($mode)"
+		fi
+	done
 fi
 
 section 'launchd'

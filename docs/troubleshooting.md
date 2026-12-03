@@ -25,7 +25,7 @@ testd doctor --json
 testd doctor --fix
 ```
 
-`doctor` checks your config, operator secret, OS resolver route, actual `.test` DNS resolution, optional Caddy integration, PKI validity, and the HTTPS edge. (PKI is always required for registration TLS even when the built-in browser edge is disabled; OS root trust is required only when the built-in edge is enabled.)
+`doctor` checks your config, operator secret, OS resolver route, actual `.test` DNS resolution, optional Caddy integration, PKI validity, and the HTTPS edge. It starts temporary DNS and built-in HTTPS listeners when needed, so `testd host` can be stopped during these checks. An external HTTPS front must be running if the built-in edge is disabled. PKI is always required for registration TLS; OS root trust is required only when the built-in edge is enabled.
 
 | Exit code | Meaning |
 |---|---|
