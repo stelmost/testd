@@ -12,17 +12,23 @@ pub struct InstallRequest {
 
 /** OpenSSH joins command arguments into a remote shell command. */
 pub fn bootstrap_command() -> String {
-	let script = format!("version='{HELPER_VERSION}'\n{}", include_str!("bootstrap.sh"));
+	/* Windows checkouts can embed CRLF, which remote POSIX shells reject. */
+	let script = format!("version='{HELPER_VERSION}'\n{}", include_str!("bootstrap.sh")).replace("\r\n", "\n");
 	format!("sh -c '{}'", script.replace('\'', "'\\''"))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
 	use super::*;
-	use std::os::unix::fs::PermissionsExt;
-	use std::process::Stdio;
-	use std::time::Duration;
+	#[cfg(unix)]
+	use std::{os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
 
+	#[test]
+	fn bootstrap_command_uses_unix_line_endings() {
+		assert!(!bootstrap_command().contains('\r'), "the remote POSIX shell requires LF line endings");
+	}
+
+	#[cfg(unix)]
 	const HELPER: &str = r#"#!/bin/sh
 case "$1" in
 	--version) printf 'testd %s\n' '@VERSION@' ;;
@@ -31,6 +37,7 @@ case "$1" in
 esac
 "#;
 
+	#[cfg(unix)]
 	#[tokio::test]
 	async fn openssh_command_preserves_the_script_and_quoted_home_path() {
 		let root = tempfile::tempdir().unwrap();

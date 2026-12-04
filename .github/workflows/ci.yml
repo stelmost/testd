@@ -4,6 +4,7 @@ on:
   push:
     branches: [master]
     paths:
+      - '.gitattributes'
       - '.github/workflows/ci.yml'
       - '.github/workflows/release.yml'
       - '.github/actions/**'
@@ -27,6 +28,7 @@ on:
       - 'bun.lock'
   pull_request:
     paths:
+      - '.gitattributes'
       - '.github/workflows/ci.yml'
       - '.github/workflows/release.yml'
       - '.github/actions/**'
