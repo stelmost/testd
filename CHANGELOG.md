@@ -4,6 +4,14 @@ Format: Keep a Changelog. Versions follow SemVer. The CLI, daemon, and tray ship
 
 ## [Unreleased]
 
+## [0.1.0-alpha.8] - 2026-12-04
+
+### Fixed
+
+- Built-in DNS server on Windows now ignores per-datagram `WSAECONNRESET` errors instead of stopping the DNS listener
+- SSH remote helper bootstrap now normalizes line endings to LF so Windows builds do not send CRLF to remote POSIX shells
+- `testd doctor` now keeps its temporary DNS probe alive through OS resolution and cache repair and starts a temporary HTTPS edge probe when the host is not running
+
 ## [0.1.0-alpha.7] - 2026-12-02
 
 ### Added
