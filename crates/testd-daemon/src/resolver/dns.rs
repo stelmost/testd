@@ -52,7 +52,7 @@ impl DnsResolver {
 		let server_tld = tld.to_owned();
 
 		let task = crate::task::BackgroundTask(tokio::spawn(async move {
-			if let Err(e) = run_server(socket, server_domains, &server_tld).await {
+			if let Err(e) = run_server(socket, server_domains, server_tld).await {
 				eprintln!("DNS server error: {e}");
 			}
 		}));
@@ -135,16 +135,31 @@ fn insert_domain(domains: &mut HashMap<String, Ipv4Addr>, name: &str, address: I
 }
 
 /// Run the DNS server loop, answering queries from the domain map.
-async fn run_server(socket: UdpSocket, domains: DomainMap, tld: &str) -> io::Result<()> {
+async fn run_server(socket: UdpSocket, domains: DomainMap, tld: String) -> io::Result<()> {
 	let mut buf = vec![0u8; 512];
 
-	loop {
+	/* The closure owns its captures: borrowed ones fail the spawned task's Send check. */
+	serve_datagrams(async move || {
 		let (len, src) = socket.recv_from(&mut buf).await?;
-		let response = match handle_query(&buf[..len], &domains, tld).await {
-			Ok(data) => data,
-			Err(()) => continue, // Malformed query: drop it
+		let Ok(response) = handle_query(&buf[..len], &domains, &tld).await else {
+			return Ok(()); // Malformed query: drop it
 		};
 		socket.send_to(&response, src).await?;
+		Ok(())
+	})
+	.await
+}
+
+/// Serve datagrams until one fails with an error that is not confined to that datagram.
+async fn serve_datagrams(mut serve_one: impl AsyncFnMut() -> io::Result<()>) -> io::Result<()> {
+	loop {
+		match serve_one().await {
+			Ok(()) => {},
+			/* Windows reports an ICMP port unreachable for an earlier reply as WSAECONNRESET on a later send or receive. */
+			#[cfg(windows)]
+			Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {},
+			Err(error) => return Err(error),
+		}
 	}
 }
 
@@ -404,6 +419,28 @@ mod tests {
 		let domains: DomainMap = Arc::new(RwLock::new(HashMap::new()));
 		for bytes in [&[][..], &[0, 1, 2, 3][..]] {
 			assert!(handle_query(bytes, &domains, "test").await.is_err());
+		}
+	}
+
+	#[tokio::test]
+	async fn connection_resets_skip_one_datagram_only_on_windows() {
+		/* Windows reports the reset as Winsock error 10054; elsewhere a reset stays fatal as before. */
+		let reset = if cfg!(windows) {
+			io::Error::from_raw_os_error(10054)
+		} else {
+			io::Error::from(io::ErrorKind::ConnectionReset)
+		};
+		let unrelated = io::Error::from(io::ErrorKind::PermissionDenied);
+		let mut outcomes = std::collections::VecDeque::from([Err(reset), Ok(()), Err(unrelated)]);
+		let error = serve_datagrams(async || outcomes.pop_front().expect("errors must stop the server"))
+			.await
+			.unwrap_err();
+		if cfg!(windows) {
+			assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+			assert!(outcomes.is_empty());
+		} else {
+			assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+			assert_eq!(outcomes.len(), 2);
 		}
 	}
 }
